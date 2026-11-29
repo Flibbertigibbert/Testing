@@ -1,21 +1,28 @@
 """
-Order value forecasting pipeline.
+Order value forecasting pipeline (v3).
 
 One file, used by both the notebook (forecast.ipynb) and the Streamlit app (app.py),
 so the code shown in the app is exactly the code that produced the numbers.
 
+Data (US Indirect, Whale customers, all material groups)
+  ORDERS_DAILY_REF      day x material group x tier       -> order value, list, discount, cost, margin
+  ORDER_QUOTE_OPTY      day x opportunity x material group -> orders linked to their opportunity
+  UNIVERSE_QUOTE_OPTY   quote version x order date         -> every opportunity and quote (converted or not)
+
 Steps
-  1. load_data            read the quote/order CSV
+  1. load_data            read the three tables
   2. build_features       one row per month, every feature known at the start of that month
   3. design_matrix        turn features into (X, y) for a given forecast horizon h
-  4. run_backtest         train/test all 11 models at every horizon (walk-forward)
-  5. score_table          compare models: train vs test, per approach (H1, H3, H6)
-  6. final_forecast       forecast the next 6 months with the best model per approach
+  4. select_features      pick the top-K correlated features, using training months only
+  5. run_backtest         rolling origin: for every chosen test month, refit on data up to the origin
+  6. score_table          compare models: train vs test, per approach (H1, H3, H6), ranked by MAPE
+  7. final_forecast       forecast the next 6 months with the best model per approach
 
 Run `python forecast_pipeline.py` to rebuild everything into ./outputs/
 """
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 
@@ -34,79 +41,201 @@ from xgboost import XGBRegressor
 
 warnings.filterwarnings("ignore")
 
-DATA_FILE = Path(__file__).with_name("complete_opp_order_quote.csv")
+# --------------------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------------------
+DATA_DIR = Path(__file__).parent
+FILES = {
+    "odr": "ORDERS_DAILY_REF_sample.csv",
+    "oqo": "ORDER_QUOTE_OPTY_sample.csv",
+    "uni": "UNIVERSE_QUOTE_OPTY_sample.csv",
+}
 OUT_DIR = Path(__file__).with_name("outputs")
 
-LARGE = 1_000_000            # orders at or above this are "large"
-MATURE_LAG = 9               # quotes this many months old have had time to convert (max observed lag = 8)
-LARGE_WINDOW = 36            # months used to estimate the expected large-order amount
-DATA_START = None            # None = first month with both quotes and orders; or set a month, e.g. pd.Timestamp(2021, 7, 1)
-PIPELINE_WARMUP = 6          # months of quotes needed before the open-pipeline features are trusted
-TEST_MONTHS = 22             # length of the walk-forward test period, ending at the last month with actuals
-MIN_TRAIN_MONTHS = 24        # the test period never starts before this many training months
+# ======================= YOUR INPUT ====================================================
+# Run settings_report() on the real tables and change any value it marks "Check".
+
 APPROACHES = {"H1": 1, "H3": 3, "H6": 6}   # approach name -> number of months ahead
-MAX_NULL_SHARE = 0.5         # drop a feature that is blank in more than half of the months with actuals
+
+# Backtest: which months to forecast and score. For each test month M and each h, the model is trained
+# on ALL data up to the origin M - h (features included) and forecasts M. Nothing after the origin is used.
+BACKTEST_MONTHS = None       # None = the last N_BACKTEST_MONTHS complete months, or a list e.g. ["2026-01", "2026-02"]
+N_BACKTEST_MONTHS = 6
+FORECAST_ORIGIN = None       # last month of actuals the final forecast starts from. None = last complete month.
+                             # e.g. "2026-03" -> forecasts Apr-Sep 2026 using data up to March only
+TRAIN_START = None           # first target month a model may learn from. None = as early as the features allow.
+
+# Outliers (instead of a fixed "large order" threshold). An order = opportunity x order day.
+OUTLIER_K = 1.5              # an order is an outlier if log(value) > Q3 + K x IQR of log(order value)
+OUTLIER_ACTION = "exclude"   # "tag"     = keep the value, only flag it
+                             # "cap"     = cut the order down to the fence value
+                             # "exclude" = drop the order from the target
+
+# Conversion: quotes that do not convert are closed quickly, so every quote is counted and a quote
+# counts as converted once it has an order.
+CONVERSION_LAG = "auto"      # months a quote is given to convert before it enters the conversion rate.
+                             # "auto" = the lag by which CONVERSION_SHARE of converted quotes had ordered
+CONVERSION_SHARE = 0.90
+USE_OPP_VALUE = True         # use total_opportunity_value_close_dt_usd in features. Set False if that value is
+                             # updated at close (it would then leak the outcome into earlier months)
+
+USE_AI_EVENT = True          # add the ai_era flag (1 from AI_EVENT on) as a candidate feature
+AI_EVENT = pd.Timestamp("2024-12-01")   # business event: step-up in opportunity volume and value (confirm the date)
+
+# Machine-learning features: chosen automatically at every origin from the training months only.
+TOP_K_FEATURES = 12          # how many of the most correlated features a model uses (10-13 suggested)
+MAX_FEATURE_CORR = 0.95      # skip a feature this correlated with one already picked (1.0 = off)
+SARIMAX_K = 10               # SARIMAX: number of features (exogenous variables), chosen like the ML features
+SARIMAX_NO_ORDER_FEATURES = True   # SARIMAX may not use features built only from past order value / order counts
+MAX_NULL_SHARE = 0.5         # a feature blank in more than half of the training months is not a candidate
 MIN_TRAIN_ROWS = 12          # an ML model needs at least this many complete months to be fitted
-RANK_METRIC = "MAPE"         # how models are ranked and the winner picked, on regular orders: "MAPE", "WAPE" or "MAE"
-MAX_ABS_BIAS = 0.20          # a model can only win if its test bias is within +/-20% (MAPE favours forecasts that are too low)
+OVERFIT_FACTOR = 2.0         # gap (test / train MAPE) this many times the baseline's gap = overfitting
+# =======================================================================================
 
-
-# --------------------------------------------------------------------------------------
-# 0. Dates: every date the pipeline uses is worked out from the data
-# --------------------------------------------------------------------------------------
-def data_start(df: pd.DataFrame) -> pd.Timestamp:
-    """
-    First month of the feature table: DATA_START if set, otherwise the first month that has BOTH quotes and orders.
-    Months before the first order would enter the series as zero sales (orders simply weren't recorded yet),
-    which wrecks the time-series models and the lag features, so the series starts where order history starts.
-    """
-    if DATA_START is not None:
-        return pd.Timestamp(DATA_START).to_period("M").to_timestamp()
-    first_quote = df["quote_creation_date"].min().to_period("M").to_timestamp()
-    order_months = pd.to_datetime(df["order_date_month"].dropna())
-    first_order = order_months.min().to_period("M").to_timestamp() if len(order_months) else first_quote
-    return max(first_quote, first_order)
-
-
-def timeline(start, last_actual) -> dict:
-    """
-    All the dates the pipeline needs, from the first data month and the last month with actuals:
-      pipeline_ready : open-quote features are trusted from here (PIPELINE_WARMUP months of quotes)
-      cohort_ready   : the mature-cohort features exist from here (MATURE_LAG + 12 months of quotes)
-      train_start    : first month the models train on (= cohort_ready, when every feature exists)
-      test_start     : first walk-forward test month (the last TEST_MONTHS months with actuals)
-    """
-    start, last_actual = pd.Timestamp(start), pd.Timestamp(last_actual)
-    after = lambda n: start + pd.DateOffset(months=n)
-    tl = {"start": start, "pipeline_ready": after(PIPELINE_WARMUP), "cohort_ready": after(MATURE_LAG + 12),
-          "last_actual": last_actual}
-    tl["train_start"] = tl["cohort_ready"]
-    tl["test_start"] = max(last_actual - pd.DateOffset(months=TEST_MONTHS - 1),
-                           tl["train_start"] + pd.DateOffset(months=MIN_TRAIN_MONTHS))
-    if tl["test_start"] > last_actual - pd.DateOffset(months=max(APPROACHES.values()) - 1):
-        months = (last_actual.year - start.year) * 12 + last_actual.month - start.month + 1
-        raise ValueError(
-            f"Only {months} months of data ({start:%b %Y} to {last_actual:%b %Y}). The models need "
-            f"{MATURE_LAG + 12} months of warm-up + {MIN_TRAIN_MONTHS} training months + "
-            f"{max(APPROACHES.values())} test months. Lower MIN_TRAIN_MONTHS or TEST_MONTHS, or use a longer extract.")
-    return tl
-
-
-def feat_timeline(feat: pd.DataFrame) -> dict:
-    """The timeline of a feature table: its first month and its last month with actual orders."""
-    return timeline(feat.index.min(), feat["order_value"].last_valid_index())
+# Columns that hold one value on every row (grain filters and audit columns): dropped on load
+AUDIT_COLS = ["is_active", "is_deleted", "is_indexed", "create_date", "update_date", "create_user", "update_user"]
+GRAIN_COLS = ["rtm_cleaned", "transaction_country", "business_pch_level_3", "country_code", "go_to_mkt_rt_nm"]
 
 
 # --------------------------------------------------------------------------------------
 # 1. Load
 # --------------------------------------------------------------------------------------
-def load_data(path: str | Path = DATA_FILE) -> pd.DataFrame:
-    """Read the quote-level CSV. One row per quote; order columns are filled only when the quote became an order."""
-    return pd.read_csv(
-        path,
-        dtype={"order_number": "string"},
-        parse_dates=["opp_creation_date", "quote_creation_date", "quote_expiry_date", "order_date_month"],
-    )
+def load_data(data_dir: str | Path = DATA_DIR) -> dict[str, pd.DataFrame]:
+    """Read the three tables. Returns {"odr": ..., "oqo": ..., "uni": ...}."""
+    data_dir = Path(data_dir)
+    dates = {"odr": ["order_create_date"],
+             "oqo": ["order_create_date", "cl_2_dt"],
+             "uni": ["crt_4_dt", "cl_2_dt", "creation_dt", "order_create_date"]}
+    ids = {"opportunity_id_on_header": "string", "hpe_opty_i_nm": "string", "quote_id_version": "string",
+           "global_entity_id": "string"}
+    out = {}
+    for key, name in FILES.items():
+        d = pd.read_csv(data_dir / name, parse_dates=dates[key], dtype=ids)
+        out[key] = d.drop(columns=[c for c in AUDIT_COLS + GRAIN_COLS if c in d.columns])
+    # cl_2_dt (close date) is read but never used: it may be overwritten with the actual close date.
+    return out
+
+
+def last_complete_month(dates: pd.Series) -> pd.Timestamp:
+    """Month start of the last COMPLETE month. Data ending on 24 Oct -> September."""
+    last_day = dates.max()
+    month = last_day.to_period("M").to_timestamp()
+    return month if (last_day + pd.Timedelta(days=1)).month != last_day.month else month - pd.DateOffset(months=1)
+
+
+def month_start(s: pd.Series) -> pd.Series:
+    return s.dt.to_period("M").dt.to_timestamp()
+
+
+def months_between(later: pd.Series, earlier: pd.Series) -> pd.Series:
+    return (later.dt.year - earlier.dt.year) * 12 + (later.dt.month - earlier.dt.month)
+
+
+def to_month(x) -> pd.Timestamp:
+    return pd.Timestamp(x).to_period("M").to_timestamp()
+
+
+def fiscal_calendar(idx: pd.DatetimeIndex) -> pd.DataFrame:
+    """HPE fiscal year runs Nov-Oct. Fiscal quarters end in Jan, Apr, Jul and Oct."""
+    fm = (idx.month - 11) % 12 + 1                     # Nov = 1 ... Oct = 12
+    cal = pd.DataFrame(index=idx)
+    cal["calendar_month"] = idx.month
+    cal["fiscal_year"] = idx.year + (idx.month >= 11)
+    cal["fiscal_month"] = fm
+    cal["fiscal_quarter"] = (fm - 1) // 3 + 1
+    cal["month_in_fqtr"] = (fm - 1) % 3 + 1            # 3 = quarter-end month
+    cal["is_fq_end"] = (cal["month_in_fqtr"] == 3).astype(int)
+    cal["is_fy_end"] = (idx.month == 10).astype(int)
+    if USE_AI_EVENT:
+        cal["ai_era"] = (idx >= AI_EVENT).astype(int)
+    return cal
+
+
+CALENDAR_COLS = ["calendar_month", "fiscal_year", "fiscal_month", "fiscal_quarter", "month_in_fqtr",
+                 "is_fq_end", "is_fy_end", "ai_era", "trend"]
+
+
+def order_events(oqo: pd.DataFrame) -> pd.DataFrame:
+    """
+    One row per order event = opportunity x order day (material-group lines added up).
+    ORDER_QUOTE_OPTY has no order number, and its order_count is counted per material group,
+    so it cannot be added up across groups. An opportunity rarely orders twice on the same day.
+    """
+    ev = (oqo.groupby(["order_create_date", "opportunity_id_on_header"], as_index=False)
+          .agg(order_value=("net_amount_usd", "sum"), list_price=("list_price", "sum")))
+    ev["order_month"] = month_start(ev["order_create_date"])
+    return ev
+
+
+def outlier_fence(ev: pd.DataFrame, k: float | None = None) -> float:
+    """
+    Upper fence for one order: exp(Q3 + k x IQR) on log(order value).
+    Log scale because order sizes are skewed (whale customers place large orders routinely):
+    only orders far above the usual size are flagged.
+    """
+    k = OUTLIER_K if k is None else k
+    lv = np.log(ev.loc[ev["order_value"] > 0, "order_value"])
+    q1, q3 = lv.quantile([0.25, 0.75])
+    return float(np.exp(q3 + k * (q3 - q1)))
+
+
+def tag_outliers(ev: pd.DataFrame, fence: float) -> pd.DataFrame:
+    ev = ev.copy()
+    ev["is_outlier"] = ev["order_value"] > fence
+    ev["excess_value"] = (ev["order_value"] - fence).clip(lower=0)      # amount above the fence
+    return ev
+
+
+def quote_table(uni: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """
+    One row per quote version. UNIVERSE repeats the opportunity/quote columns on every order row,
+    so de-duplicate first. Orders on or after `cutoff` are treated as not happened yet.
+    """
+    u = uni[uni["creation_dt"] < cutoff].copy()
+    u.loc[u["order_create_date"] >= cutoff, ["order_create_date", "net_amount_usd"]] = np.nan
+    q = (u.groupby("quote_id_version", as_index=False)
+         .agg(opp=("hpe_opty_i_nm", "first"), opp_created=("crt_4_dt", "first"),
+              opp_value=("total_opportunity_value_close_dt_usd", "first"), created=("creation_dt", "first"),
+              quote_net=("quote_net_amount", "first"), first_order=("order_create_date", "min")))
+    q["quote_month"] = month_start(q["created"])
+    q["days_to_order"] = (q["first_order"] - q["created"]).dt.days
+    q["months_to_order"] = months_between(month_start(q["first_order"]), q["quote_month"])
+    return q
+
+
+def opportunity_table(q: pd.DataFrame) -> pd.DataFrame:
+    """One row per opportunity, from its quote versions: created date, value, number of versions, first order."""
+    o = (q.groupby("opp", as_index=False)
+         .agg(created=("opp_created", "first"), opp_value=("opp_value", "first"),
+              n_versions=("quote_id_version", "size"), first_quote=("created", "min"), first_order=("first_order", "min")))
+    o["opp_month"] = month_start(o["created"])
+    o["days_to_order"] = (o["first_order"] - o["created"]).dt.days
+    o["months_to_order"] = months_between(month_start(o["first_order"]), o["opp_month"])
+    o["days_to_first_quote"] = (o["first_quote"] - o["created"]).dt.days
+    return o
+
+
+def quote_orders(uni: pd.DataFrame, q: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """Order rows of converted quotes (UNIVERSE), with the quote's net amount, before `cutoff`."""
+    o = uni.loc[uni["order_create_date"].notna() & (uni["order_create_date"] < cutoff),
+                ["quote_id_version", "order_create_date", "net_amount_usd"]]
+    o = o.merge(q[["quote_id_version", "quote_net"]], on="quote_id_version", how="left")
+    o["order_month"] = month_start(o["order_create_date"])
+    return o
+
+
+def conversion_lag(q: pd.DataFrame, before: pd.Timestamp, share: float | None = None) -> int:
+    """
+    Months a quote (or opportunity) needs before it counts in the conversion rate: the smallest L such that
+    `share` of converted rows (first order before `before`) ordered within L months of their creation month.
+    Works on any table with `first_order` and `months_to_order` (quote_table or opportunity_table).
+    Uses only orders before `before`, so the backtest never sees the test months.
+    """
+    if CONVERSION_LAG != "auto":
+        return int(CONVERSION_LAG)
+    share = CONVERSION_SHARE if share is None else share
+    m = q.loc[q["first_order"] < before, "months_to_order"]
+    return int(np.ceil(m.quantile(share))) if len(m) else 1
 
 
 # --------------------------------------------------------------------------------------
@@ -121,117 +250,167 @@ def _in_window(dates, month, start_back, end_back=0):
     return (dates >= month - pd.DateOffset(months=start_back)) & (dates < month - pd.DateOffset(months=end_back))
 
 
-def build_features(df: pd.DataFrame, extra_months: int = 2) -> tuple[pd.DataFrame, pd.Timestamp]:
+TARGET_COLS = ["order_value", "target_value", "n_orders", "outlier_value", "outlier_n"]
+
+
+def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6) -> tuple[pd.DataFrame, pd.Timestamp]:
     """
     Build the monthly feature table. Row M only uses information available at the START of month M.
-    Returns (features, last_actual_month).
+    Actuals end at the last COMPLETE month; anything dated after it is ignored.
+    Returns (features, last_actual_month). Settings used are kept in feat.attrs.
     """
-    df = df.assign(order_date_month=df["order_date_month"].dt.to_period("M").dt.to_timestamp())  # month start
-    orders = df[df["order_number"].notna()].drop_duplicates("order_number").copy()
-    orders["is_large"] = orders["order_value"] >= LARGE
-    last_actual = orders["order_date_month"].max()
-    tl = timeline(data_start(df), last_actual)
-    months = pd.date_range(tl["start"], last_actual + pd.DateOffset(months=extra_months), freq="MS")
+    odr, oqo, uni = data["odr"], data["oqo"], data["uni"]
+    last_actual = last_complete_month(odr["order_create_date"])
+    cutoff = last_actual + pd.DateOffset(months=1)                 # first day that is NOT an actual
+    odr = odr[odr["order_create_date"] < cutoff].assign(month=lambda d: month_start(d["order_create_date"]))
+    ev = order_events(oqo[oqo["order_create_date"] < cutoff])
+    fence = outlier_fence(ev)
+    ev = tag_outliers(ev, fence)
+    first = ev["order_month"].min()
+    months = pd.date_range(first, last_actual + pd.DateOffset(months=extra_months), freq="MS")
 
-    def monthly_sum(frame, date_col, value_col):
+    def monthly(frame, date_col, value_col):
         return frame.groupby(date_col)[value_col].sum().reindex(months, fill_value=0)
 
     feat = pd.DataFrame(index=months)
     feat.index.name = "month"
 
     # ---- targets ----
-    feat["order_value"] = monthly_sum(orders, "order_date_month", "order_value")
-    feat["n_orders"] = orders.groupby("order_date_month").size().reindex(months, fill_value=0)
-    feat["regular_value"] = monthly_sum(orders[~orders["is_large"]], "order_date_month", "order_value")
-    feat["large_value"] = feat["order_value"] - feat["regular_value"]
-    feat["log_order_value"] = np.log1p(feat["order_value"])
-    targets = ["order_value", "n_orders", "regular_value", "large_value", "log_order_value"]
-    feat.loc[feat.index > last_actual, targets] = np.nan
+    feat["order_value"] = monthly(odr, "month", "net_amount_usd")            # total order value (ORDERS_DAILY_REF)
+    feat["n_orders"] = ev.groupby("order_month").size().reindex(months, fill_value=0)
+    out = ev[ev["is_outlier"]]
+    feat["outlier_n"] = out.groupby("order_month").size().reindex(months, fill_value=0)
+    feat["outlier_value"] = monthly(out, "order_month", "order_value")
+    removed = {"tag": 0, "cap": monthly(out, "order_month", "excess_value"), "exclude": feat["outlier_value"]}[OUTLIER_ACTION]
+    feat["target_value"] = feat["order_value"] - removed                     # what every model forecasts
+    feat.loc[feat.index > last_actual, TARGET_COLS] = np.nan
 
-    # ---- calendar ----
-    feat["month_num"] = feat.index.month
-    feat["quarter"] = feat.index.quarter
-    feat["month_in_qtr"] = (feat.index.month - 1) % 3 + 1
-    feat["is_qtr_start"] = (feat["month_in_qtr"] == 1).astype(int)
-    feat["is_year_end"] = (feat.index.month == 12).astype(int)
+    # ---- calendar (HPE fiscal year: Nov-Oct) ----
+    feat = feat.join(fiscal_calendar(feat.index))
     feat["trend"] = np.arange(len(feat))
 
     # ---- past orders (shift(1) = only months before M) ----
-    for col in ["order_value", "regular_value", "n_orders"]:
+    for col in ["target_value", "n_orders"]:
         for lag in [1, 2, 3, 12]:
             feat[f"{col}_lag{lag}"] = feat[col].shift(lag)
         past = feat[col].shift(1)
         for w in [3, 6, 12]:
             feat[f"{col}_roll_mean{w}"] = past.rolling(w, min_periods=w).mean()
         feat[f"{col}_roll_median12"] = past.rolling(12, min_periods=12).median()
-    feat["regular_value_same_mq_mean"] = feat.groupby("month_in_qtr")["regular_value"].transform(
+    feat["target_value_same_mq_mean"] = feat.groupby("month_in_fqtr")["target_value"].transform(
         lambda s: s.shift(1).rolling(4, min_periods=2).mean())
-    large_cnt = orders[orders["is_large"]].groupby("order_date_month").size().reindex(months, fill_value=0)
-    feat["large_count_roll12"] = large_cnt.shift(1).rolling(12, min_periods=12).sum()
-    feat["large_value_roll12"] = feat["large_value"].shift(1).rolling(12, min_periods=12).sum()
+    feat["outlier_n_roll12"] = feat["outlier_n"].shift(1).rolling(12, min_periods=12).sum()
 
-    # ---- pipeline (main quote per revision, to avoid double counting) ----
-    q = df[df["quote_to_consider"] == "Y"].copy()
-    q["quote_month"] = q["quote_creation_date"].dt.to_period("M").dt.to_timestamp()
-
-    def open_quotes(month, window):
-        created = _in_window(q["quote_month"], month, window)
-        not_yet_ordered = q["order_date_month"].isna() | (q["order_date_month"] >= month)
-        return q[created & not_yet_ordered]
-
-    for w in [3, 6]:
-        sel = [open_quotes(m, w) for m in months]
-        feat[f"open_quotes_n_{w}m"] = [len(s) for s in sel]
-        feat[f"open_quotes_value_{w}m"] = [s["quote_net_amount"].sum() for s in sel]
-
-    new_q = q.groupby("quote_month").agg(n=("quote_key", "size"), value=("quote_net_amount", "sum")).reindex(months, fill_value=0)
-    feat["new_quotes_n_lag1"] = new_q["n"].shift(1)
-    feat["new_quotes_value_lag1"] = new_q["value"].shift(1)
-    opps = df.drop_duplicates("opp_id").copy()
-    opps["opp_month"] = opps["opp_creation_date"].dt.to_period("M").dt.to_timestamp()
-    new_o = opps.groupby("opp_month").agg(n=("opp_id", "size"), value=("opp_value", "sum")).reindex(months, fill_value=0)
+    # ---- quotes (every quote version counts) ----
+    q = quote_table(uni, cutoff)
+    qo = quote_orders(uni, q, cutoff)
+    new_q = q.groupby("quote_month").agg(n=("quote_id_version", "size"), value=("quote_net", "sum")).reindex(months, fill_value=0)
+    feat["quotes_n_lag1"] = new_q["n"].shift(1)
+    feat["quotes_value_lag1"] = new_q["value"].shift(1)
+    feat["quotes_n_roll_mean3"] = new_q["n"].shift(1).rolling(3, min_periods=3).mean()
+    feat["quotes_value_roll_mean3"] = new_q["value"].shift(1).rolling(3, min_periods=3).mean()
+    opps = q.drop_duplicates("opp").assign(opp_month=lambda d: month_start(d["opp_created"]))
+    new_o = opps.groupby("opp_month").agg(n=("opp", "size"), value=("opp_value", "sum")).reindex(months, fill_value=0)
     feat["new_opps_n_lag1"] = new_o["n"].shift(1)
-    feat["new_opps_value_lag1"] = new_o["value"].shift(1)
-    feat.loc[feat.index < tl["pipeline_ready"], [c for c in feat if c.startswith("open_quotes")]] = np.nan
+    if USE_OPP_VALUE:
+        feat["new_opps_value_lag1"] = new_o["value"].shift(1)
 
-    # ---- conversion, realization, discount, gross margin ----
-    o = orders.copy()
-    o["quote_month"] = o["quote_creation_date"].dt.to_period("M").dt.to_timestamp()
-    o["months_to_order"] = ((o["order_date_month"].dt.year - o["quote_month"].dt.year) * 12
-                            + (o["order_date_month"].dt.month - o["quote_month"].dt.month))
+    # ---- conversion, conversion time, realization ----
+    # A conversion = one order (quote version x order day). A repeat order on the same quote/opportunity is a new conversion.
+    o = opportunity_table(q)
+    ce = (qo.drop_duplicates(["quote_id_version", "order_create_date"])
+          .merge(q[["quote_id_version", "opp", "created", "quote_month"]], on="quote_id_version")
+          .merge(o[["opp", "opp_month"]].assign(opp_created=o["created"]), on="opp"))
+    ce["days"] = (ce["order_create_date"] - ce["created"]).dt.days
+    ce["opp_days"] = (ce["order_create_date"] - ce["opp_created"]).dt.days
+    test_start = backtest_months(last_actual)[0]
+    L = conversion_lag(q, test_start)            # time to FIRST order, estimated before the first test month: no look-ahead
     rows = []
     for m in months:
         r = {}
-        for w in [6, 12]:                                        # conversion: flow ratio
-            ow, qw = o[_in_window(o["order_date_month"], m, w)], q[_in_window(q["quote_month"], m, w)]
-            r[f"conv_flow_n_{w}m"] = _ratio(len(ow), len(qw))
-            r[f"conv_flow_value_{w}m"] = _ratio(ow["order_value"].sum(), qw["quote_net_amount"].sum())
-        cohort = q[_in_window(q["quote_month"], m, MATURE_LAG + 12, MATURE_LAG)]   # conversion: mature cohort
-        won = cohort["order_date_month"].notna() & (cohort["order_date_month"] < m)
-        r["conv_cohort_n"] = _ratio(won.sum(), len(cohort))
-        r["conv_cohort_value"] = _ratio(cohort.loc[won, "quote_net_amount"].sum(), cohort["quote_net_amount"].sum())
-        for w in [3, 6, 12]:                                     # realization, discount, margin
-            ow = o[_in_window(o["order_date_month"], m, w)]
-            ov = ow["order_value"].sum()
-            r[f"realization_quote_{w}m"] = _ratio(ov, ow["quote_net_amount"].sum())
-            r[f"discount_pct_{w}m"] = _ratio(ow["discount_amount"].sum(), ov + ow["discount_amount"].sum())
-            r[f"gm_pct_{w}m"] = _ratio(ow["gross_margin"].sum(), ov)
-        o12 = o[_in_window(o["order_date_month"], m, 12)]
-        r["realization_list_12m"] = _ratio(o12["order_value"].sum(), o12["quote_list_price"].sum())
-        r["realization_opp_12m"] = _ratio(o12["order_value"].sum(), o12["opp_value"].sum())
-        r["avg_order_size_12m"] = _ratio(o12["order_value"].sum(), len(o12))
-        r["avg_months_to_order_12m"] = o12["months_to_order"].mean() if len(o12) else np.nan
-        o1 = o[_in_window(o["order_date_month"], m, 1)]
-        r["gm_value_lag1"] = o1["gross_margin"].sum()
-        r["discount_value_lag1"] = o1["discount_amount"].sum()
-        r["gm_value_roll12"] = o12["gross_margin"].sum()
-        open6, new1 = open_quotes(m, 6), q[_in_window(q["quote_month"], m, 1)]
-        r["open_quotes_discount_pct_6m"] = 1 - _ratio(open6["quote_net_amount"].sum(), open6["quote_list_price"].sum())
-        r["new_quotes_discount_pct_lag1"] = 1 - _ratio(new1["quote_net_amount"].sum(), new1["quote_list_price"].sum())
+        converted = q["first_order"] < m                                       # has at least one order before M
+        known = ce[ce["order_create_date"] < m]                                # conversions known at the start of M
+        for w in [3, 6, 12]:
+            cohort = _in_window(q["quote_month"], m, L + w, L)                 # quotes that had >= L months to convert
+            c = q[cohort]
+            won = converted[cohort]
+            r[f"conv_rate_n_{w}m"] = _ratio(_in_window(known["quote_month"], m, L + w, L).sum(), len(c))
+            r[f"conv_rate_value_{w}m"] = _ratio(c.loc[won, "quote_net"].sum(), c["quote_net"].sum())
+            cw = ce[_in_window(ce["order_create_date"], m, w)]                 # conversions in the window
+            r[f"days_to_order_mean_{w}m"] = cw["days"].mean() if len(cw) else np.nan
+            r[f"days_to_order_median_{w}m"] = cw["days"].median() if len(cw) else np.nan
+            ow = qo[_in_window(qo["order_month"], m, w)]                       # order rows in the window
+            r[f"realization_{w}m"] = _ratio(ow["net_amount_usd"].sum(),
+                                            ow.drop_duplicates("quote_id_version")["quote_net"].sum())
+        recent = q[_in_window(q["quote_month"], m, max(L, 1))]                # quotes still inside their conversion lag
+        r["recent_quotes_value"] = recent["quote_net"].sum()
         rows.append(r)
-    ratios = pd.DataFrame(rows, index=months)
-    ratios["expected_pipeline_value"] = feat["open_quotes_value_6m"] * ratios["conv_cohort_value"] * ratios["realization_quote_12m"]
-    ratios.loc[ratios.index < tl["cohort_ready"], ["conv_cohort_n", "conv_cohort_value", "expected_pipeline_value"]] = np.nan
+    conv = pd.DataFrame(rows, index=months)
+    conv["pipeline_implied_value"] = conv["recent_quotes_value"] * conv["conv_rate_value_12m"] * conv["realization_12m"]
+    early = conv.index < first + pd.DateOffset(months=L + 12)                  # cohort window reaches before the first order
+    conv.loc[early, [c for c in conv if c.startswith("conv_rate") or c == "pipeline_implied_value"]] = np.nan
+
+    # ---- opportunities (one row per opportunity, from UNIVERSE) ----
+    oo = qo.merge(q[["quote_id_version", "opp"]], on="quote_id_version").merge(o[["opp", "opp_value"]], on="opp")
+    L_opp = conversion_lag(o, test_start)          # opportunities take longer than quotes: their own lag
+    rows = []
+    for m in months:
+        r = {}
+        converted = o["first_order"] < m
+        known = ce[ce["order_create_date"] < m]
+        for w in [3, 6, 12]:
+            cohort = _in_window(o["opp_month"], m, L_opp + w, L_opp)
+            c, won = o[cohort], converted[cohort]
+            r[f"opp_conv_rate_n_{w}m"] = _ratio(_in_window(known["opp_month"], m, L_opp + w, L_opp).sum(), len(c))
+            cw = ce[_in_window(ce["order_create_date"], m, w)]
+            r[f"opp_days_to_order_mean_{w}m"] = cw["opp_days"].mean() if len(cw) else np.nan
+            if USE_OPP_VALUE:
+                r[f"opp_conv_rate_value_{w}m"] = _ratio(c.loc[won, "opp_value"].sum(), c["opp_value"].sum())
+                ow = oo[_in_window(oo["order_month"], m, w)]
+                r[f"opp_realization_{w}m"] = _ratio(ow["net_amount_usd"].sum(), ow.drop_duplicates("opp")["opp_value"].sum())
+        o12 = o[_in_window(o["opp_month"], m, 12)]
+        r["quotes_per_opp_12m"] = o12["n_versions"].mean() if len(o12) else np.nan
+        r["opp_days_to_first_quote_12m"] = o12["days_to_first_quote"].mean() if len(o12) else np.nan
+        open_opps = o[(o["created"] < m) & ~converted & _in_window(o["opp_month"], m, L_opp + 1)]   # still inside their lag
+        r["open_opps_n"] = len(open_opps)
+        if USE_OPP_VALUE:
+            r["open_opps_value"] = open_opps["opp_value"].sum()
+        rows.append(r)
+    opp = pd.DataFrame(rows, index=months)
+    # repeat orders: an opportunity can order more than once
+    evo = ev.sort_values("order_create_date")
+    evo["is_repeat"] = evo.groupby("opportunity_id_on_header").cumcount() > 0
+    rep = evo.groupby("order_month").agg(n=("is_repeat", "size"), rn=("is_repeat", "sum"),
+                                         v=("order_value", "sum"),
+                                         rv=("order_value", lambda x: x[evo.loc[x.index, "is_repeat"]].sum())).reindex(months, fill_value=0)
+    r12 = rep.shift(1).rolling(12, min_periods=12).sum()
+    opp["repeat_order_share_12m"] = r12["rn"] / r12["n"].replace(0, np.nan)
+    opp["repeat_value_share_12m"] = r12["rv"] / r12["v"].replace(0, np.nan)
+    opp["opps_n_roll_mean3"] = new_o["n"].shift(1).rolling(3, min_periods=3).mean()
+    if USE_OPP_VALUE:
+        opp["opps_value_roll_mean3"] = new_o["value"].shift(1).rolling(3, min_periods=3).mean()
+    early = opp.index < first + pd.DateOffset(months=L_opp + 12)
+    opp.loc[early, [c for c in opp if c.startswith("opp_conv_rate")]] = np.nan
+
+    # ---- discount, gross margin, mix ----
+    rows = []
+    for m in months:
+        r = {}
+        for w in [3, 6, 12]:
+            dw = odr[_in_window(odr["month"], m, w)]
+            r[f"discount_pct_{w}m"] = _ratio(-dw["discount_amount"].sum(), dw["list_price"].sum())
+            r[f"gm_pct_{w}m"] = _ratio(dw["final_gross_margin"].sum(), dw["net_amount_usd"].sum())
+        d12, e12, d1 = odr[_in_window(odr["month"], m, 12)], ev[_in_window(ev["order_month"], m, 12)], odr[_in_window(odr["month"], m, 1)]
+        r["avg_order_size_12m"] = _ratio(e12["order_value"].sum(), len(e12))
+        r["server_share_12m"] = _ratio(d12.loc[d12["mtrl_mstr_mtrl_grp_cd"] == "SERVER", "net_amount_usd"].sum(),
+                                       d12["net_amount_usd"].sum())
+        r["very_frequent_share_12m"] = _ratio(d12.loc[d12["entity_tier"].str.contains("Very Frequent"), "net_amount_usd"].sum(),
+                                              d12["net_amount_usd"].sum())
+        r["gm_value_lag1"] = d1["final_gross_margin"].sum()
+        r["discount_value_lag1"] = -d1["discount_amount"].sum()
+        r["gm_value_roll12"] = d12["final_gross_margin"].sum()
+        rows.append(r)
+    ratios = conv.join(opp).join(pd.DataFrame(rows, index=months))
     feat = feat.join(ratios)
 
     # ---- gaps and empty features ----
@@ -240,88 +419,233 @@ def build_features(df: pd.DataFrame, extra_months: int = 2) -> tuple[pd.DataFram
     known = feat.index <= last_actual + pd.DateOffset(months=1)
     feat.loc[known, ratios.columns] = feat.loc[known, ratios.columns].ffill()
     # Drop features that are still blank in most months with actuals (e.g. an input column empty in the extract)
-    null_share = feat.loc[:last_actual].drop(columns=targets).isna().mean()
+    null_share = feat.loc[:last_actual].drop(columns=TARGET_COLS).isna().mean()
     dropped = null_share[null_share > MAX_NULL_SHARE]
-    feat = feat.drop(columns=dropped.index)
-    feat.attrs["dropped_features"] = dropped.round(2).to_dict()
+    feat = feat.drop(columns=dropped.index).astype("float64")    # one numeric type (counts can come back as Int64)
 
     # Months more than 1 step past the data depend on activity not seen yet -> unknown, not zero
     unseen = feat.index > last_actual + pd.DateOffset(months=1)
-    feat.loc[unseen, [c for c in feat if c not in targets and not c.startswith(
-        ("month_num", "quarter", "month_in_qtr", "is_", "trend"))]] = np.nan
+    feat.loc[unseen, [c for c in feat if c not in TARGET_COLS and c not in CALENDAR_COLS]] = np.nan
+    feat.attrs.update(dropped_features=dropped.round(2).to_dict(), outlier_fence=fence, conversion_lag=L, opp_conversion_lag=L_opp,
+                      outlier_orders=ev[ev["is_outlier"]].sort_values("order_value", ascending=False).to_dict("records"))
     return feat, last_actual
 
 
-TARGET_COLS = ["order_value", "n_orders", "regular_value", "large_value", "log_order_value"]
+def outlier_table(feat: pd.DataFrame) -> pd.DataFrame:
+    """The outlier orders found by build_features (largest first)."""
+    cols = ["order_create_date", "opportunity_id_on_header", "order_value", "excess_value", "order_month"]
+    return pd.DataFrame(feat.attrs.get("outlier_orders", []), columns=cols)
+
+
+# --------------------------------------------------------------------------------------
+# Feature catalogue: how every feature is calculated (generated from the feature names)
+# --------------------------------------------------------------------------------------
+_Q = "quote versions (UNIVERSE_QUOTE_OPTY, one row per quote_id_version)"
+FEATURE_RULES = [
+    # (regex, group, calculation). {w} / {k} are filled from the name. M = the month being described.
+    (r"calendar_month$", "Calendar", "Calendar month of M (1-12)."),
+    (r"fiscal_year$", "Calendar", "HPE fiscal year of M: calendar year + 1 for Nov and Dec."),
+    (r"fiscal_month$", "Calendar", "(calendar_month - 11) mod 12 + 1, so Nov = 1 ... Oct = 12."),
+    (r"fiscal_quarter$", "Calendar", "(fiscal_month - 1) // 3 + 1."),
+    (r"month_in_fqtr$", "Calendar", "(fiscal_month - 1) mod 3 + 1: 1, 2 or 3 (3 = quarter-end: Jan, Apr, Jul, Oct)."),
+    (r"is_fq_end$", "Calendar", "1 if month_in_fqtr = 3, else 0."),
+    (r"is_fy_end$", "Calendar", "1 if M is October, else 0."),
+    (r"ai_era$", "Calendar", "1 if M >= AI_EVENT, else 0. Optional (USE_AI_EVENT)."),
+    (r"trend$", "Calendar", "Month counter: 0 for the first month of data, +1 each month."),
+    (r"seasonal_baseline$", "Target month", "Mean of target_value in the last 4 months with the same month_in_fqtr as M, among months <= origin."),
+    (r"(\w+)_lag12_target$", "Target month", "{0} of month M - 12 (known because h <= 12)."),
+    (r"target_value_lag(\d+)$", "Past orders", "target_value of month M - {0}."),
+    (r"target_value_roll_mean(\d+)$", "Past orders", "Mean of target_value over months M-{0} ... M-1."),
+    (r"target_value_roll_median12$", "Past orders", "Median of target_value over months M-12 ... M-1."),
+    (r"target_value_same_mq_mean$", "Past orders", "Mean of target_value in M-3, M-6, M-9, M-12 (same position in the fiscal quarter; needs >= 2)."),
+    (r"n_orders_lag(\d+)$", "Past orders", "Number of orders (opportunity x order day, ORDER_QUOTE_OPTY) in month M - {0}."),
+    (r"n_orders_roll_mean(\d+)$", "Past orders", "Mean number of orders per month over M-{0} ... M-1."),
+    (r"n_orders_roll_median12$", "Past orders", "Median number of orders per month over M-12 ... M-1."),
+    (r"outlier_n_roll12$", "Past orders", "Number of outlier orders (value > outlier fence) in M-12 ... M-1."),
+    (r"quotes_n_lag1$", "Quotes", "Count of " + _Q + " with creation_dt in M-1."),
+    (r"quotes_value_lag1$", "Quotes", "Sum of quote_net_amount of quote versions created in M-1."),
+    (r"quotes_n_roll_mean3$", "Quotes", "Mean monthly count of quote versions created in M-3 ... M-1."),
+    (r"quotes_value_roll_mean3$", "Quotes", "Mean monthly quote_net_amount of quote versions created in M-3 ... M-1."),
+    (r"new_opps_n_lag1$", "Opportunities", "Count of opportunities with crt_4_dt (opportunity created) in M-1."),
+    (r"new_opps_value_lag1$", "Opportunities", "Sum of total_opportunity_value_close_dt_usd of opportunities created in M-1."),
+    (r"conv_rate_n_(\d+)m$", "Conversion",
+     "Conversions (orders = quote version x order day, dated before M; a repeat order counts again) of the quote versions created in "
+     "M-L-{0} ... M-L-1, divided by the number of those quote versions. L = conversion lag (CONVERSION_LAG), so every quote counted "
+     "had at least L months to convert. Can exceed 1 when quotes order repeatedly."),
+    (r"conv_rate_value_(\d+)m$", "Conversion",
+     "Same quotes as conv_rate_n_{0}m, by value: quote_net_amount of quotes with at least one order before M / quote_net_amount of all of them "
+     "(a quote's value is counted once; repeat-order value is in realization)."),
+    (r"days_to_order_mean_(\d+)m$", "Conversion time",
+     "Mean days from quote creation_dt to the order date, over every conversion (repeat orders included) dated M-{0} ... M-1."),
+    (r"days_to_order_median_(\d+)m$", "Conversion time", "Median of the same days as days_to_order_mean_{0}m."),
+    (r"realization_(\d+)m$", "Realization",
+     "Sum of net_amount_usd of orders in M-{0} ... M-1 / sum of quote_net_amount of the quote versions those orders came from."),
+    (r"recent_quotes_value$", "Conversion", "Sum of quote_net_amount of quote versions created in M-max(L,1) ... M-1 (still inside their conversion lag)."),
+    (r"pipeline_implied_value$", "Conversion", "recent_quotes_value x conv_rate_value_12m x realization_12m: order value the recent quotes should bring."),
+    (r"opp_conv_rate_n_(\d+)m$", "Opportunities",
+     "Conversions (orders dated before M, repeat orders included) of the opportunities created in M-L_opp-{0} ... M-L_opp-1, divided by "
+     "the number of those opportunities. L_opp = opportunity conversion lag (same rule as L, on opportunity creation date crt_4_dt)."),
+    (r"opp_conv_rate_value_(\d+)m$", "Opportunities",
+     "Same opportunities as opp_conv_rate_n_{0}m, weighted by total_opportunity_value_close_dt_usd. Needs USE_OPP_VALUE."),
+    (r"opp_realization_(\d+)m$", "Opportunities",
+     "Sum of net_amount_usd of orders in M-{0} ... M-1 / sum of opportunity value of the opportunities those orders came from. Needs USE_OPP_VALUE."),
+    (r"opp_days_to_order_mean_(\d+)m$", "Opportunities",
+     "Mean days from opportunity creation (crt_4_dt) to the order date, over every conversion (repeat orders included) dated M-{0} ... M-1."),
+    (r"quotes_per_opp_12m$", "Opportunities", "Mean number of quote versions per opportunity, opportunities created in M-12 ... M-1."),
+    (r"opp_days_to_first_quote_12m$", "Opportunities", "Mean days from opportunity creation to its first quote, opportunities created in M-12 ... M-1."),
+    (r"open_opps_n$", "Opportunities", "Opportunities created in M-L_opp-1 ... M-1 with no order before M (still inside their conversion lag)."),
+    (r"open_opps_value$", "Opportunities", "Sum of opportunity value of those open opportunities. Needs USE_OPP_VALUE."),
+    (r"repeat_order_share_12m$", "Opportunities",
+     "Orders in M-12 ... M-1 from an opportunity that had already ordered before / all orders in M-12 ... M-1."),
+    (r"repeat_value_share_12m$", "Opportunities", "Same as repeat_order_share_12m, weighted by order value."),
+    (r"opps_n_roll_mean3$", "Opportunities", "Mean monthly count of opportunities created in M-3 ... M-1."),
+    (r"opps_value_roll_mean3$", "Opportunities", "Mean monthly opportunity value created in M-3 ... M-1. Needs USE_OPP_VALUE."),
+    (r"discount_pct_(\d+)m$", "Discount", "-sum(discount_amount) / sum(list_price), ORDERS_DAILY_REF rows in M-{0} ... M-1 (discounts are negative)."),
+    (r"discount_value_lag1$", "Discount", "-sum(discount_amount) of ORDERS_DAILY_REF rows in M-1."),
+    (r"gm_pct_(\d+)m$", "Gross margin", "sum(final_gross_margin) / sum(net_amount_usd), ORDERS_DAILY_REF rows in M-{0} ... M-1."),
+    (r"gm_value_lag1$", "Gross margin", "sum(final_gross_margin) of ORDERS_DAILY_REF rows in M-1."),
+    (r"gm_value_roll12$", "Gross margin", "sum(final_gross_margin) of ORDERS_DAILY_REF rows in M-12 ... M-1."),
+    (r"avg_order_size_12m$", "Mix", "Sum of order value / number of orders (opportunity x day) in M-12 ... M-1."),
+    (r"server_share_12m$", "Mix", "net_amount_usd with mtrl_mstr_mtrl_grp_cd = SERVER / all net_amount_usd, M-12 ... M-1."),
+    (r"very_frequent_share_12m$", "Mix", "net_amount_usd with entity_tier containing 'Very Frequent' / all net_amount_usd, M-12 ... M-1."),
+    (r"order_value$", "Target", "Sum of net_amount_usd in ORDERS_DAILY_REF for month M (actual)."),
+    (r"target_value$", "Target", "order_value after OUTLIER_ACTION: tag = unchanged, cap = outlier orders cut to the fence, exclude = outlier orders removed."),
+    (r"n_orders$", "Target", "Number of orders (opportunity x order day) in month M."),
+    (r"outlier_n$", "Target", "Number of outlier orders in month M."),
+    (r"outlier_value$", "Target", "Value of outlier orders in month M."),
+]
+
+
+def feature_catalogue(columns) -> pd.DataFrame:
+    """One row per feature: group and the exact calculation. M = the month the row describes."""
+    rows = []
+    for c in columns:
+        for pat, group, calc in FEATURE_RULES:
+            m = re.fullmatch(pat, c)
+            if m:
+                rows.append({"Feature": c, "Group": group, "Calculation": calc.format(*m.groups())})
+                break
+        else:
+            rows.append({"Feature": c, "Group": "Other", "Calculation": ""})
+    return pd.DataFrame(rows)
 
 
 # --------------------------------------------------------------------------------------
 # 3. Design matrix for horizon h (direct forecasting)
 # --------------------------------------------------------------------------------------
-# Features the ML models use. "At origin" features come from the last row known when the forecast is made.
-ORIGIN_FEATURES = ["regular_value_roll_mean12", "open_quotes_n_3m", "expected_pipeline_value",
-                   "conv_flow_value_12m", "realization_quote_12m", "discount_pct_12m", "gm_pct_12m"]
-ML_FEATURES = ["month_in_qtr", "is_qtr_start", "trend", "seasonal_baseline",
-               "regular_value_lag12_target", "n_orders_lag12_target"] + ORIGIN_FEATURES
-
-
 def seasonal_baseline(y: pd.Series, origin: pd.Timestamp, target: pd.Timestamp) -> float:
-    """Average of the last 4 months that sit in the same position of the quarter as `target`, known at `origin`."""
+    """Average of the last 4 months in the same position of the (fiscal) quarter as `target`, known at `origin`."""
     k = [target - pd.DateOffset(months=3 * i) for i in range(1, 9)]
     known = [m for m in k if m <= origin and m in y.index and pd.notna(y.get(m))]
     return float(np.mean([y[m] for m in known[:4]])) if len(known) >= 2 else np.nan
 
 
-def design_matrix(feat: pd.DataFrame, h: int, horizon_end: pd.Timestamp | None = None) -> pd.DataFrame:
+META_COLS = ["origin", "h", "y", "order_value"]
+
+
+def origin_columns(feat: pd.DataFrame) -> list[str]:
+    """Features read from the origin: everything except targets and calendar (calendar is taken for the target month)."""
+    return [c for c in feat.columns if c not in TARGET_COLS and c not in CALENDAR_COLS]
+
+
+def design_matrix(feat: pd.DataFrame, h: int) -> pd.DataFrame:
     """
     One row per TARGET month M, forecast from ORIGIN T = M - h (the last month with actuals).
-      - calendar features describe the target month M
-      - lag-12 features come from M-12 (always known because h <= 6 < 12)
-      - "at origin" features come from feature row T+1, which only uses data up to T
+      - calendar features describe the target month M (always known)
+      - lag-12 features come from M-12 (known because h <= 6 < 12)
+      - every other feature comes from feature row T+1, which only uses data up to T
     """
-    y = feat["regular_value"]
+    y = feat["target_value"]
     first = feat.index.min()
-    end = horizon_end or feat.index.max()
-    targets = pd.date_range(first + pd.DateOffset(months=12), end, freq="MS")
+    cal = fiscal_calendar(feat.index)
+    org = origin_columns(feat)
     rows = []
-    for M in targets:
+    for M in pd.date_range(first + pd.DateOffset(months=12), feat.index.max(), freq="MS"):
         T = M - pd.DateOffset(months=h)
+        r = {"target_month": M, "origin": T, "h": h}
+        r.update({c: cal.at[M, c] for c in cal.columns if c not in ("calendar_month", "fiscal_year")})
+        r["trend"] = (M.year - first.year) * 12 + M.month - first.month
+        r["seasonal_baseline"] = seasonal_baseline(y, T, M)
+        r["target_value_lag12_target"] = y.get(M - pd.DateOffset(months=12), np.nan)
+        r["n_orders_lag12_target"] = feat["n_orders"].get(M - pd.DateOffset(months=12), np.nan)
         row_T1 = T + pd.DateOffset(months=1)
-        r = {"target_month": M, "origin": T, "h": h,
-             "month_in_qtr": (M.month - 1) % 3 + 1,
-             "is_qtr_start": int((M.month - 1) % 3 == 0),
-             "trend": (M.year - first.year) * 12 + M.month - first.month,
-             "seasonal_baseline": seasonal_baseline(y, T, M),
-             "regular_value_lag12_target": y.get(M - pd.DateOffset(months=12), np.nan),
-             "n_orders_lag12_target": feat["n_orders"].get(M - pd.DateOffset(months=12), np.nan)}
-        for c in ORIGIN_FEATURES:
-            if c in feat.columns:              # skip features dropped by build_features
-                r[c] = feat[c].get(row_T1, np.nan)
-        r["y_regular"] = y.get(M, np.nan)
-        r["y_total"] = feat["order_value"].get(M, np.nan)
+        r.update({c: feat.at[row_T1, c] for c in org})
+        r["y"] = y.get(M, np.nan)
+        r["order_value"] = feat["order_value"].get(M, np.nan)
         rows.append(r)
-    return pd.DataFrame(rows).set_index("target_month")
-
-
-def active_features(X: pd.DataFrame) -> list[str]:
-    """ML_FEATURES present in the design matrix with at least one value (dropped features are skipped)."""
-    return [c for c in ML_FEATURES if c in X.columns and X[c].notna().any()]
-
-
-def expected_large(feat: pd.DataFrame, origin: pd.Timestamp, window: int = LARGE_WINDOW) -> float:
-    """Expected large-order value per month = average of the last `window` months, known at `origin`."""
-    hist = feat.loc[:origin, "large_value"].dropna()
-    return float(hist.iloc[-window:].mean())
+    X = pd.DataFrame(rows).set_index("target_month")
+    num = X.columns.drop("origin")
+    X[num] = X[num].astype(float)
+    return X
 
 
 # --------------------------------------------------------------------------------------
-# 4. The models (11): baseline, 3 time-series, 7 machine-learning
+# 4. Feature selection (per origin, training months only)
 # --------------------------------------------------------------------------------------
-# Each model answers: "given everything known at `origin`, what is regular order value in months origin+1 ... origin+H?"
+def training_rows(X: pd.DataFrame, origin: pd.Timestamp) -> pd.DataFrame:
+    """Rows a model may learn from at `origin`: target months up to the origin (their actuals are known)."""
+    tr = X[(X.index <= origin) & X["y"].notna()]
+    return tr[tr.index >= to_month(TRAIN_START)] if TRAIN_START else tr
+
+
+def select_features(train: pd.DataFrame, k: int | None = None) -> tuple[list[str], pd.Series]:
+    """
+    Rank every candidate feature by |Spearman correlation| with y on the TRAINING rows only, then take the
+    top k, skipping one that is more than MAX_FEATURE_CORR correlated with a feature already picked.
+    Candidates are all features in the design matrix: each is known at the forecast origin, so none leaks.
+    Returns (chosen features, |correlation| of every candidate).
+    """
+    k = TOP_K_FEATURES if k is None else k
+    cands = [c for c in train.columns if c not in META_COLS]
+    cands = [c for c in cands if train[c].notna().mean() >= 1 - MAX_NULL_SHARE and train[c].nunique() > 1]
+    corr = train[cands].corrwith(train["y"], method="spearman").abs().dropna().sort_values(ascending=False)
+    chosen = []
+    for c in corr.index:
+        if len(chosen) == k:
+            break
+        if chosen and train[chosen].corrwith(train[c], method="spearman").abs().max() > MAX_FEATURE_CORR:
+            continue
+        chosen.append(c)
+    # keep enough complete rows: drop the emptiest chosen feature until MIN_TRAIN_ROWS rows are complete
+    while chosen and len(train.dropna(subset=chosen)) < MIN_TRAIN_ROWS:
+        chosen.remove(train[chosen].isna().sum().idxmax())
+    return chosen, corr
+
+
+def selected_features(designs: dict, origin: pd.Timestamp, h: int):
+    """Cached selection for (origin, h). Returns (features, complete training rows, correlations)."""
+    cache = designs.setdefault("_sel", {})
+    if (origin, h) not in cache:
+        train = training_rows(designs[h], origin)
+        cols, corr = select_features(train)
+        cache[(origin, h)] = (cols, train.dropna(subset=cols + ["y"]), corr)
+    return cache[(origin, h)]
+
+
+def make_designs(feat: pd.DataFrame) -> dict:
+    return {h: design_matrix(feat, h) for h in range(1, max(APPROACHES.values()) + 1)}
+
+
+def selection_log(designs: dict) -> pd.DataFrame:
+    """Which features were chosen at every origin and horizon, with their rank and correlation."""
+    rows = []
+    for (T, h), (cols, train, corr) in designs.get("_sel", {}).items():
+        for rank, c in enumerate(cols, start=1):
+            rows.append(dict(model="ML", origin=T, h=h, rank=rank, feature=c, abs_spearman=corr[c], train_rows=len(train)))
+    for T, (cols, corr, n) in designs.get("_sx", {}).items():          # SARIMAX: one choice for all horizons (h = 0)
+        for rank, c in enumerate(cols, start=1):
+            rows.append(dict(model="SARIMAX", origin=T, h=0, rank=rank, feature=c, abs_spearman=corr[c], train_rows=n))
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------------------
+# 5. The models (12): baseline, 3 time-series, SARIMAX with features, 7 machine-learning
+# --------------------------------------------------------------------------------------
+# Each model answers: "given everything known at `origin`, what is target_value in months origin+1 ... origin+H?"
 # Time-series models forecast all H months from one fit. ML models use one direct model per h.
 
 def model_seasonal_baseline(feat, origin, H, **_):
-    y = feat["regular_value"]
+    y = feat["target_value"]
     return [seasonal_baseline(y, origin, origin + pd.DateOffset(months=h)) for h in range(1, H + 1)]
 
 
@@ -341,9 +665,12 @@ def fit_arima(y_log):
     return best
 
 
+def _history(feat, origin):
+    return np.log1p(feat.loc[:origin, "target_value"].dropna())
+
+
 def model_arima(feat, origin, H, **_):
-    y = np.log1p(feat.loc[:origin, "regular_value"].dropna())
-    return list(np.expm1(fit_arima(y).forecast(H).values))
+    return list(np.expm1(fit_arima(_history(feat, origin)).forecast(H).values))
 
 
 def fit_ets(y_log):
@@ -351,8 +678,7 @@ def fit_ets(y_log):
 
 
 def model_ets(feat, origin, H, **_):
-    y = np.log1p(feat.loc[:origin, "regular_value"].dropna())
-    return list(np.expm1(fit_ets(y).forecast(H).values))
+    return list(np.expm1(fit_ets(_history(feat, origin)).forecast(H).values))
 
 
 def fit_sarima(y_log):
@@ -360,11 +686,61 @@ def fit_sarima(y_log):
 
 
 def model_sarima(feat, origin, H, **_):
-    y = np.log1p(feat.loc[:origin, "regular_value"].dropna())
-    return list(np.expm1(fit_sarima(y).forecast(H).values))
+    return list(np.expm1(fit_sarima(_history(feat, origin)).forecast(H).values))
 
 
-# ---- machine-learning model makers (all use ML_FEATURES) ----
+# ---- SARIMAX: SARIMA + a few features (exogenous variables) ----
+# A feature must be supplied for every month forecast. Calendar flags are known ahead. Every other feature is
+# known only for the month after the origin (row T+1, built from data up to T), so it is held at that value
+# for the later months ("frozen at the origin").
+SARIMAX_CALENDAR = ["is_fy_end", "ai_era"]     # calendar candidates (the 3-month season is already in the model)
+# Short lags and 3-month features follow the quarter pattern: frozen at the origin they would repeat one month's
+# level for 6 months (and the seasonal part of the model already covers them). Only slow-moving features are used.
+SARIMAX_EXCLUDE = r".*(_lag\d+|_same_mq_mean|_roll_mean3|_3m)$"
+# Features built only from past order value or order counts (SARIMAX already has the order history itself)
+ORDER_ONLY = r"(target_value|n_orders|outlier_n)_.*|avg_order_size_12m"
+
+
+def sarimax_inputs(feat, origin, designs=None):
+    """y (log) and the SARIMAX_K features chosen on the months up to `origin` (|Spearman| with y, like select_features)."""
+    y = _history(feat, origin)
+    cands = [c for c in origin_columns(feat) if not re.fullmatch(SARIMAX_EXCLUDE, c)
+             and not (SARIMAX_NO_ORDER_FEATURES and re.fullmatch(ORDER_ONLY, c))]
+    cands += [c for c in SARIMAX_CALENDAR if c in feat.columns]
+    train = feat.loc[y.index, cands].assign(y=y)
+    if TRAIN_START:
+        train = train[train.index >= to_month(TRAIN_START)]
+    cols, corr = select_features(train, k=SARIMAX_K)
+    X = feat.loc[train.index, cols]
+    start = X.notna().all(axis=1).idxmax() if len(cols) else train.index[0]   # first month with every feature filled
+    X, y = X.loc[start:].ffill(), y.loc[start:]
+    if designs is not None:
+        designs.setdefault("_sx", {})[origin] = (cols, corr, len(y))
+    return y, X, cols
+
+
+def fit_sarimax(y_log, X):
+    mu, sd = X.mean(), X.std().replace(0, 1).fillna(1)
+    fit = SARIMAX(y_log, exog=(X - mu) / sd if len(X.columns) else None, order=(1, 0, 0),
+                  seasonal_order=(1, 0, 0, 3), trend="c").fit(disp=False)
+    return fit, mu, sd
+
+
+def model_sarimax(feat, origin, H, designs=None, **_):
+    y, X, cols = sarimax_inputs(feat, origin, designs)
+    try:
+        fit, mu, sd = fit_sarimax(y, X)
+    except Exception:
+        return [np.nan] * H
+    future = pd.date_range(origin + pd.DateOffset(months=1), periods=H, freq="MS")
+    cal = fiscal_calendar(future)
+    Xf = pd.DataFrame({c: cal[c] if c in cal.columns else feat.at[origin + pd.DateOffset(months=1), c] for c in cols},
+                      index=future)
+    Xf = Xf.fillna(X.iloc[-1]) if len(cols) else None
+    return list(np.expm1(fit.forecast(H, exog=(Xf - mu) / sd if len(cols) else None).values))
+
+
+# ---- machine-learning model makers (features chosen by select_features) ----
 def make_linear():
     return make_pipeline(StandardScaler(), LinearRegression())
 
@@ -411,18 +787,15 @@ TS_FITTERS = {"ARIMA": fit_arima, "ETS": fit_ets, "SARIMA": fit_sarima}   # univ
 
 def _ml_model(make_model):
     def predict(feat, origin, H, designs):
-        train_start = feat_timeline(feat)["train_start"]
         preds = []
         for h in range(1, H + 1):
-            X = designs[h]
-            cols = active_features(X)
-            train = X[(X.index <= origin) & (X.index >= train_start)].dropna(subset=cols + ["y_regular"])
-            if len(train) < MIN_TRAIN_ROWS:
+            cols, train, _ = selected_features(designs, origin, h)
+            if len(train) < MIN_TRAIN_ROWS or not cols:
                 preds.append(np.nan)           # not enough complete months yet: no forecast
                 continue
-            model = make_model().fit(train[cols], train["y_regular"])
+            model = make_model().fit(train[cols], train["y"])
             target = origin + pd.DateOffset(months=h)
-            preds.append(float(model.predict(X.loc[[target], cols].fillna(train[cols].median()))[0]))
+            preds.append(float(model.predict(designs[h].loc[[target], cols].fillna(train[cols].median()))[0]))
         return preds
     return predict
 
@@ -432,15 +805,17 @@ MODELS = {
     "ARIMA": model_arima,
     "ETS": model_ets,
     "SARIMA": model_sarima,
+    "SARIMAX": model_sarimax,
     **{name: _ml_model(maker) for name, maker in ML_MAKERS.items()},
 }
 
 MODEL_INFO = {
-    "Seasonal baseline": ("Simple rule", "Average of the last 4 months in the same position of the quarter. The benchmark every model must beat."),
+    "Seasonal baseline": ("Simple rule", "Average of the last 4 months in the same position of the fiscal quarter (quarter-end months Jan/Apr/Jul/Oct together). The benchmark every model must beat."),
     "ARIMA": ("Time series, own history only", "ARIMA(p,0,q) on log values, order picked by lowest AIC. Uses no features and no seasonality: only the series' own past values and errors."),
-    "ETS": ("Time series", "Holt-Winters exponential smoothing on log values, damped trend + 3-month (quarterly) season."),
+    "ETS": ("Time series", "Holt-Winters exponential smoothing on log values, damped trend + 3-month (fiscal quarter) season."),
     "SARIMA": ("Time series", "Seasonal ARIMA(1,0,0)(1,0,0)[3] on log values: last month + same month last quarter."),
-    "Linear regression": ("Machine learning, linear", "Ordinary least squares on the 13 features, with no penalty. Shows what happens without shrinkage."),
+    "SARIMAX": ("Time series with features", "The SARIMA model plus up to SARIMAX_K = 10 slow-moving features most correlated with order value (6- and 12-month windows, rates, shares; no features built only from past orders; chosen at each origin on training months only). Calendar flags are known ahead; other features are held at their value at the origin."),
+    "Linear regression": ("Machine learning, linear", "Ordinary least squares on the selected features, with no penalty. Shows what happens without shrinkage."),
     "Ridge": ("Machine learning, linear", "Linear regression with a penalty that shrinks weak features (strength chosen by cross-validation)."),
     "Random forest": ("Machine learning, trees", "Average of 200 decision trees, each on a random sample of rows/features."),
     "Gradient boosting": ("Machine learning, trees", "scikit-learn: 200 shallow trees added one after another, each correcting the previous errors."),
@@ -451,69 +826,71 @@ MODEL_INFO = {
 
 
 # --------------------------------------------------------------------------------------
-# 5. Backtest: train fit + walk-forward test
+# 6. Backtest: rolling origin over the chosen test months
 # --------------------------------------------------------------------------------------
-def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, progress=None) -> pd.DataFrame:
-    """
-    For every model, approach (H1/H3/H6) and forecast origin, forecast regular order value,
-    add the expected large-order amount, and store predictions next to actuals.
+def backtest_months(last_actual: pd.Timestamp, months=None) -> pd.DatetimeIndex:
+    """The months to forecast and score. `months` (or BACKTEST_MONTHS) if given, else the last N_BACKTEST_MONTHS."""
+    months = months if months is not None else BACKTEST_MONTHS
+    if months:
+        idx = pd.DatetimeIndex(sorted({to_month(m) for m in months}))
+        return idx[idx <= last_actual]
+    return pd.date_range(last_actual - pd.DateOffset(months=N_BACKTEST_MONTHS - 1), last_actual, freq="MS")
 
-    TEST : origins from the month before test_start to last_actual - 1. Each model is refit using only data
-           up to the origin; a forecast is scored only where its months have actuals.
-    TRAIN: models fit once on train_start ... the month before test_start, scored on those months (in-sample).
-    Both dates come from feat_timeline(feat), so nothing here is hard-coded.
+
+def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, progress=None) -> pd.DataFrame:
     """
-    tl = feat_timeline(feat)
+    TEST : every test month M is forecast from every origin T = M - h (h = 1 ... 6). At each origin the model
+           (and its feature selection) is refit on ALL data up to T, exactly as it would be in real use.
+    TRAIN: at the first origin (the month before the first test month), each model's in-sample fit on the
+           months it was trained on. Compared with TEST it shows overfitting.
+    """
+    S = backtest_months(last_actual, months)
     Hmax = max(APPROACHES.values())
-    designs = {h: design_matrix(feat, h) for h in range(1, Hmax + 1)}
+    designs = make_designs(feat)
+    origins = sorted({M - pd.DateOffset(months=h) for M in S for h in range(1, Hmax + 1)})
     out = []
 
-    # ---- TEST: walk-forward, refit at every origin ----
-    origins = pd.date_range(tl["test_start"] - pd.DateOffset(months=1), last_actual - pd.DateOffset(months=1), freq="MS")
     steps, done = len(MODELS) * len(origins), 0
     for name, fn in MODELS.items():
         for T in origins:
-            H = min(Hmax, (last_actual.year - T.year) * 12 + last_actual.month - T.month)
-            preds = fn(feat, T, H, designs=designs)
-            large = expected_large(feat, T)
-            for h, p in enumerate(preds, start=1):
+            hs = [h for h in range(1, Hmax + 1) if T + pd.DateOffset(months=h) in S]
+            preds = fn(feat, T, max(hs), designs=designs)
+            for h in hs:
                 M = T + pd.DateOffset(months=h)
-                out.append(dict(model=name, set="test", origin=T, h=h, target_month=M, pred_regular=p,
-                                pred_total=p + large, actual_regular=feat.at[M, "regular_value"],
-                                actual_total=feat.at[M, "order_value"]))
+                out.append(dict(model=name, set="test", origin=T, h=h, target_month=M, pred=preds[h - 1],
+                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
             done += 1
             if progress:
                 progress(done / steps, f"{name}: origin {T:%b %Y}")
 
-    # ---- TRAIN: in-sample fit on the training period ----
-    train_end = tl["test_start"] - pd.DateOffset(months=1)
-    for name, fn in MODELS.items():
+    T0 = S[0] - pd.DateOffset(months=1)           # train fit = the model as it stood before the first test month
+    for name in MODELS:
         for h in range(1, Hmax + 1):
-            X = designs[h]
-            tr = X[(X.index >= tl["train_start"]) & (X.index <= train_end)]
             if name in ML_MAKERS:
-                cols = active_features(X)
-                fit_rows = tr.dropna(subset=cols + ["y_regular"])
-                if len(fit_rows) < MIN_TRAIN_ROWS:
-                    continue                   # not enough complete training months for this model
-                model = ML_MAKERS[name]().fit(fit_rows[cols], fit_rows["y_regular"])
+                cols, fit_rows, _ = selected_features(designs, T0, h)
+                if len(fit_rows) < MIN_TRAIN_ROWS or not cols:
+                    continue
+                model = ML_MAKERS[name]().fit(fit_rows[cols], fit_rows["y"])
                 preds = pd.Series(model.predict(fit_rows[cols]), index=fit_rows.index)
             elif name == "Seasonal baseline":
-                preds = tr["seasonal_baseline"]
-            else:   # ARIMA / ETS / SARIMA: in-sample fitted values (one-step) on the training period
-                y = np.log1p(feat.loc[:train_end, "regular_value"].dropna())
-                preds = np.expm1(TS_FITTERS[name](y).fittedvalues).reindex(tr.index)
+                preds = training_rows(designs[h], T0)["seasonal_baseline"].dropna()
+            elif name == "SARIMAX":
+                tr = training_rows(designs[h], T0)
+                y, X, _ = sarimax_inputs(feat, T0)
+                preds = np.expm1(fit_sarimax(y, X)[0].fittedvalues).reindex(tr.index).dropna()
+            else:   # ARIMA / ETS / SARIMA: in-sample one-step fitted values
+                tr = training_rows(designs[h], T0)
+                preds = np.expm1(TS_FITTERS[name](_history(feat, T0)).fittedvalues).reindex(tr.index).dropna()
             for M, p in preds.items():
-                T = M - pd.DateOffset(months=h)
-                large = expected_large(feat, T)
-                out.append(dict(model=name, set="train", origin=T, h=h, target_month=M, pred_regular=p,
-                                pred_total=p + large, actual_regular=feat.at[M, "regular_value"],
-                                actual_total=feat.at[M, "order_value"]))
-    return pd.DataFrame(out)
+                out.append(dict(model=name, set="train", origin=M - pd.DateOffset(months=h), h=h, target_month=M,
+                                pred=p, actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
+    bt = pd.DataFrame(out)
+    bt.attrs["selection"] = selection_log(designs).to_dict("records")   # attrs hold plain data only
+    return bt
 
 
 # --------------------------------------------------------------------------------------
-# 6. Scoring
+# 7. Scoring
 # --------------------------------------------------------------------------------------
 METRICS = ["MAE", "MAPE", "RMSE", "WAPE", "Bias", "R2"]
 
@@ -546,139 +923,199 @@ def _metrics(pred, actual):
 
 
 def _approach_rows(bt: pd.DataFrame, approach: str):
-    """Train rows and test rows for one approach. Test keeps only origins whose whole window has actuals."""
-    H = APPROACHES[approach]
-    last_actual = bt.loc[bt["set"] == "test", "target_month"].max()
-    d = bt[bt["h"] <= H]
-    test = d[(d["set"] == "test") & (d["origin"] <= last_actual - pd.DateOffset(months=H))]
-    train = d[d["set"] == "train"].dropna(subset=["pred_regular"])
-    return train, test
+    """Approach H = forecasts 1 ... H months ahead. Every model is scored on the same (test month, h) pairs."""
+    d = bt[bt["h"] <= APPROACHES[approach]]
+    return d[d["set"] == "train"].dropna(subset=["pred"]), d[d["set"] == "test"]
 
 
-def metrics_table(bt: pd.DataFrame, approach: str, target: str = "regular") -> pd.DataFrame:
+def metrics_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
     """All six metrics for every model, on train and on test. Columns: (metric, set)."""
     train, test = _approach_rows(bt, approach)
     rows = {}
     for name in MODELS:
         tr, te = train[train["model"] == name], test[test["model"] == name]
-        m_tr = _metrics(tr[f"pred_{target}"], tr[f"actual_{target}"])
-        m_te = _metrics(te[f"pred_{target}"], te[f"actual_{target}"])
+        m_tr, m_te = _metrics(tr["pred"], tr["actual"]), _metrics(te["pred"], te["actual"])
         rows[name] = {**{(k, "Train"): v for k, v in m_tr.items()}, **{(k, "Test"): v for k, v in m_te.items()}}
     t = pd.DataFrame(rows).T
     t.columns = pd.MultiIndex.from_tuples(t.columns, names=["Metric", "Set"])
     return t[[(m, s) for m in METRICS for s in ("Train", "Test")]]
 
 
-RANK_COLUMNS = {"MAPE": "Test MAPE", "WAPE": "Test WAPE", "MAE": "Test MAE ($M)"}
-
-
-def rank_column() -> str:
-    """The score-table column that RANK_METRIC ranks on."""
-    if RANK_METRIC not in RANK_COLUMNS:
-        raise ValueError(f"RANK_METRIC must be one of {list(RANK_COLUMNS)}, not {RANK_METRIC!r}")
-    return RANK_COLUMNS[RANK_METRIC]
-
-
 def score_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
-    """
-    Comparison table for one approach. H1 uses h=1, H3 uses h=1..3, H6 uses h=1..6.
-    Test only uses origins whose whole window has actuals, so every model is scored on the same months.
-
-    Ranking uses REGULAR orders and RANK_METRIC (MAPE by default, the metric the business reads).
-    The expected large-order amount is identical for every model, so it cannot change the ranking.
-    MAPE caveat: a forecast that is too low can miss by at most 100%, one that is too high by any amount,
-    so MAPE leans towards low forecasts. A model whose test bias is beyond +/-MAX_ABS_BIAS is therefore
-    ranked after every unbiased model, whatever its MAPE ("Eligible" = False). If no model is within the
-    limit, all are ranked on Test WAPE instead.
-    Gap (test / train) = test MAE / train MAE: above 1.5 means the model memorised the training months.
-    """
-    H = APPROACHES[approach]
+    """Comparison table for one approach, ranked by TEST MAPE (lowest first)."""
     train, test = _approach_rows(bt, approach)
     rows = []
     for name in MODELS:
         tr, te = train[train["model"] == name], test[test["model"] == name]
-        r_tr, r_te = _metrics(tr["pred_regular"], tr["actual_regular"]), _metrics(te["pred_regular"], te["actual_regular"])
-        t_te = _metrics(te["pred_total"], te["actual_total"])
-        period = te.groupby("origin")[["pred_total", "actual_total"]].sum()
+        r_tr, r_te = _metrics(tr["pred"], tr["actual"]), _metrics(te["pred"], te["actual"])
         rows.append({
             "Model": name,
             "Train MAPE": r_tr["MAPE"],
             "Test MAPE": r_te["MAPE"],
+            "Gap (test / train)": r_te["MAPE"] / r_tr["MAPE"],
+            "Test MAE ($M)": r_te["MAE"] / 1e6,
+            "Test RMSE ($M)": r_te["RMSE"] / 1e6,
             "Test WAPE": r_te["WAPE"],
             "Test bias": r_te["Bias"],
-            "Train MAE ($M)": r_tr["MAE"] / 1e6,
-            "Test MAE ($M)": r_te["MAE"] / 1e6,
-            "Gap (test / train)": r_te["MAE"] / r_tr["MAE"] if r_tr["MAE"] else np.nan,
-            "Test RMSE ($M)": r_te["RMSE"] / 1e6,
             "Train R2": r_tr["R2"],
             "Test R2": r_te["R2"],
-            "Total: test MAPE": t_te["MAPE"],
-            "Total: test MAE ($M)": t_te["MAE"] / 1e6,
-            "Total: test bias": t_te["Bias"],
-            f"Total: {H}-month sum error": (period["pred_total"] - period["actual_total"]).abs().sum() / period["actual_total"].sum(),
-            "Test forecasts": int(te["pred_regular"].notna().sum()),
+            "Test forecasts": int(te["pred"].notna().sum()),
         })
     t = pd.DataFrame(rows).set_index("Model")
-    t["Eligible"] = t["Test bias"].abs() <= MAX_ABS_BIAS          # NaN bias (no forecasts) -> not eligible
-    if t["Eligible"].any():
-        t = t.sort_values(["Eligible", rank_column()], ascending=[False, True], na_position="last")
-    else:   # every model is biased beyond the limit: rank on WAPE, which doesn't favour low forecasts
-        t = t.sort_values("Test WAPE", na_position="last")
-    t["Rank"] = range(1, len(t) + 1)
-    return t
+    t["Rank"] = t["Test MAPE"].rank(method="first", na_option="bottom").astype(int)
+    return t.sort_values("Rank")
 
 
-def best_models(bt: pd.DataFrame) -> dict:
-    """Winner per approach: lowest test RANK_METRIC among models with |test bias| <= MAX_ABS_BIAS."""
-    return {a: score_table(bt, a).index[0] for a in APPROACHES}
+def overfit_threshold(t: pd.DataFrame) -> float:
+    """
+    Gap (test / train MAPE) above which a model counts as overfitting.
+    The test months can sit at a different level than the training months, which raises every model's gap.
+    The seasonal baseline cannot memorise anything, so its gap measures that change; a model whose gap is
+    OVERFIT_FACTOR x larger has memorised the training months.
+    """
+    return OVERFIT_FACTOR * max(1.0, t.loc["Seasonal baseline", "Gap (test / train)"])
+
+
+def overfit_models(t: pd.DataFrame) -> list[str]:
+    return t.index[t["Gap (test / train)"] > overfit_threshold(t)].tolist()
 
 
 def summary_table(bt: pd.DataFrame) -> pd.DataFrame:
-    """The ranking column (RANK_METRIC on regular orders) for every model x approach. MAPE/WAPE are fractions, MAE is $M."""
-    col = rank_column()
-    return pd.DataFrame({a: score_table(bt, a)[col] for a in APPROACHES}).loc[list(MODELS)]
+    """Test MAPE for every model x approach."""
+    return pd.DataFrame({a: score_table(bt, a)["Test MAPE"] for a in APPROACHES}).loc[list(MODELS)]
 
 
 # --------------------------------------------------------------------------------------
-# 7. Final forecast
+# 8. Final forecast
 # --------------------------------------------------------------------------------------
-def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFrame) -> pd.DataFrame:
+def forecast_origin(last_actual: pd.Timestamp, origin=None) -> pd.Timestamp:
+    o = origin if origin is not None else FORECAST_ORIGIN
+    return min(to_month(o), last_actual) if o else last_actual
+
+
+def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFrame, origin=None) -> pd.DataFrame:
     """
-    Forecast from origin = last_actual with the best model for each approach (see score_table: lowest test
-    RANK_METRIC among models whose test bias is within +/-MAX_ABS_BIAS).
-    The low-high range is the 10th-90th percentile of that model's test errors at the same h.
+    Forecast the months after `origin` (FORECAST_ORIGIN, default the last actual month) with the best model
+    (lowest test MAPE) of each approach, using only data up to the origin.
+    The low-high range is the 10th-90th percentile of that model's test errors (%) at the same h.
+    If the origin is before the last actual month, the actuals are shown next to the forecast.
     """
-    Hmax = max(APPROACHES.values())
-    horizon_end = last_actual + pd.DateOffset(months=Hmax)
-    designs = {h: design_matrix(feat.reindex(pd.date_range(feat.index.min(), horizon_end, freq="MS")), h)
-               for h in range(1, Hmax + 1)}
-    feat_ext = feat.reindex(pd.date_range(feat.index.min(), horizon_end, freq="MS"))
-    large = expected_large(feat, last_actual)
+    T = forecast_origin(last_actual, origin)
+    designs = make_designs(feat)
     out = []
     for approach, H in APPROACHES.items():
         best = score_table(bt, approach).index[0]
-        preds = MODELS[best](feat_ext, last_actual, H, designs=designs)
+        preds = MODELS[best](feat, T, H, designs=designs)
         test = bt[(bt["model"] == best) & (bt["set"] == "test")]
         for h, p in enumerate(preds, start=1):
-            err = (test.loc[test["h"] == h, "actual_total"] - test.loc[test["h"] == h, "pred_total"])
-            point = p + large
-            out.append(dict(approach=approach, model=best, h=h, month=last_actual + pd.DateOffset(months=h),
-                            regular=p, expected_large=large, forecast=point,
-                            low=max(0.0, point + err.quantile(0.10)), high=point + err.quantile(0.90)))
-    return pd.DataFrame(out)
+            M = T + pd.DateOffset(months=h)
+            th = test[test["h"] == h]
+            pct = ((th["actual"] - th["pred"]) / th["pred"]).dropna()
+            out.append(dict(approach=approach, model=best, origin=T, h=h, month=M, forecast=p,
+                            low=max(0.0, p * (1 + pct.quantile(0.10))) if len(pct) else np.nan,
+                            high=p * (1 + pct.quantile(0.90)) if len(pct) else np.nan,
+                            actual=feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan))
+    for h in range(1, max(APPROACHES.values()) + 1):     # log the ML features at this origin even if no ML model won
+        selected_features(designs, T, h)
+    fc = pd.DataFrame(out)
+    fc.attrs["selection"] = selection_log(designs).to_dict("records")
+    return fc
 
 
 # --------------------------------------------------------------------------------------
-def run_all(path=DATA_FILE, save=True, progress=None):
+# Settings check
+# --------------------------------------------------------------------------------------
+def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actual: pd.Timestamp) -> pd.DataFrame:
+    """
+    Check every setting against the data it is run on. Nothing here is hard-coded to the sample data:
+    run it on the real tables and change any setting marked "Check" at the top of this file.
+    """
+    rows = []
+
+    def add(setting, value, finding, ok, advice):
+        rows.append({"Setting": setting, "Current value": value, "What the data shows": finding,
+                     "Status": "OK" if ok else "Check", "If 'Check'": "" if ok else advice})
+
+    cutoff = last_actual + pd.DateOffset(months=1)
+    hist = feat.loc[:last_actual]
+    last_day = data["odr"]["order_create_date"].max()
+    add("Actuals end", f"{last_actual:%b %Y}", f"last order date {last_day:%d %b %Y}; an incomplete last month is dropped automatically",
+        True, "")
+
+    S = backtest_months(last_actual)
+    add("BACKTEST_MONTHS", ", ".join(f"{m:%b %Y}" for m in S) if BACKTEST_MONTHS else f"last {N_BACKTEST_MONTHS}: {S[0]:%b %Y} - {S[-1]:%b %Y}",
+        f"{len(S)} test months x up to 6 horizons; each forecast is refit on data up to its own origin",
+        len(S) >= 6, "Fewer than 6 test months: the metrics rest on very few forecasts. Add months if you can.")
+
+    X1 = design_matrix(feat, 1)
+    tr = training_rows(X1, S[0] - pd.DateOffset(months=1))
+    cols, _ = select_features(tr)
+    n_train = len(tr.dropna(subset=cols))
+    add("Training months", f"TRAIN_START = {TRAIN_START or 'auto'}",
+        f"{n_train} complete training months before the first test month ({tr.index.min():%b %Y} - {tr.index.max():%b %Y})",
+        n_train >= 24, "Under 24 training months: the ML models have little to learn from. Use fewer features or an earlier TRAIN_START.")
+    add("TOP_K_FEATURES", str(TOP_K_FEATURES), f"{n_train} training rows for {TOP_K_FEATURES} features ({n_train / TOP_K_FEATURES:.1f} rows per feature)",
+        n_train >= 3 * TOP_K_FEATURES, f"Fewer than 3 rows per feature: lower TOP_K_FEATURES to about {max(3, n_train // 3)}.")
+
+    out = outlier_table(feat)
+    ev = order_events(data["oqo"][data["oqo"]["order_create_date"] < cutoff])
+    add("OUTLIER_K / OUTLIER_ACTION", f"K = {OUTLIER_K}, action = {OUTLIER_ACTION}",
+        f"fence ${feat.attrs['outlier_fence']:,.0f} per order -> {len(out)} outlier orders ({len(out) / len(ev):.1%} of orders, "
+        f"{out['order_value'].sum() / ev['order_value'].sum():.0%} of value) in {out['order_month'].nunique()} months",
+        len(out) / len(ev) <= 0.02, "More than 2% of orders flagged: the fence is too low for these customers. Raise OUTLIER_K.")
+
+    q = quote_table(data["uni"], cutoff)
+    c = q[q["first_order"].notna()]
+    L = feat.attrs["conversion_lag"]
+    within30 = (c["days_to_order"] <= 30).mean()
+    add("CONVERSION_LAG", f"{CONVERSION_LAG} -> {L} month(s)",
+        f"quote -> first order: median {c['days_to_order'].median():.0f} days, {within30:.0%} within 30 days, "
+        f"{CONVERSION_SHARE:.0%} within {int(c['months_to_order'].quantile(CONVERSION_SHARE))} calendar months; "
+        f"{len(c) / len(q):.1%} of quote versions convert",
+        CONVERSION_LAG == "auto", "A fixed lag: compare it with the data above, or set CONVERSION_LAG = 'auto'.")
+
+    o = opportunity_table(q)
+    oc = o[o["first_order"].notna()]
+    add("Opportunity conversion lag", f"auto -> {feat.attrs['opp_conversion_lag']} month(s)",
+        f"opportunity created -> first order: median {oc['days_to_order'].median():.0f} days; "
+        f"{len(oc) / len(o):.1%} of opportunities convert; {o['n_versions'].mean():.1f} quote versions per opportunity",
+        True, "")
+    repeat = o["opp"].isin(ev.loc[ev.duplicated("opportunity_id_on_header"), "opportunity_id_on_header"]).sum()
+    add("USE_OPP_VALUE", str(USE_OPP_VALUE),
+        "confirmed by the business (29 Nov 2026): total_opportunity_value_close_dt_usd is not overwritten at close. "
+        f"{repeat} opportunities have more than one order",
+        True, "")
+
+    q_end = hist.loc[hist["is_fq_end"] == 1, "order_value"].sum() / hist["order_value"].sum()
+    add("Fiscal calendar", "FY Nov-Oct, quarter-ends Jan/Apr/Jul/Oct",
+        f"quarter-end months hold {q_end:.0%} of order value (an even spread would be 33%)", True, "")
+
+    if USE_AI_EVENT and AI_EVENT <= last_actual:
+        before = hist.loc[AI_EVENT - pd.DateOffset(months=12):AI_EVENT - pd.DateOffset(months=1), "order_value"].mean()
+        after = hist.loc[AI_EVENT:AI_EVENT + pd.DateOffset(months=11), "order_value"].mean()
+        add("AI_EVENT", f"on, {AI_EVENT:%b %Y}",
+            f"average monthly order value 12 months before vs after: ${before / 1e6:.2f}M -> ${after / 1e6:.2f}M ({after / before - 1:+.0%})",
+            False, "A business date the data cannot confirm: check it. Set USE_AI_EVENT = False to leave it out.")
+    else:
+        add("AI_EVENT", "off" if not USE_AI_EVENT else f"{AI_EVENT:%b %Y}", "not used as a feature", True, "")
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------------------
+def run_all(path=DATA_DIR, save=True, progress=None, months=None, origin=None):
     df = load_data(path)
     feat, last_actual = build_features(df)
-    bt = run_backtest(feat, last_actual, progress=progress)
-    fc = final_forecast(feat, last_actual, bt)
+    bt = run_backtest(feat, last_actual, months=months, progress=progress)
+    fc = final_forecast(feat, last_actual, bt, origin=origin)
     if save:
         OUT_DIR.mkdir(exist_ok=True)
         feat.to_csv(OUT_DIR / "monthly_features.csv")
+        outlier_table(feat).to_csv(OUT_DIR / "outlier_orders.csv", index=False)
+        feature_catalogue(feat.columns).to_csv(OUT_DIR / "feature_catalogue.csv", index=False)
         bt.to_csv(OUT_DIR / "backtest_predictions.csv", index=False)
+        pd.DataFrame(bt.attrs["selection"]).to_csv(OUT_DIR / "feature_selection_backtest.csv", index=False)
         fc.to_csv(OUT_DIR / "forecast_results.csv", index=False)
+        pd.DataFrame(fc.attrs["selection"]).to_csv(OUT_DIR / "feature_selection_forecast.csv", index=False)
         for a in APPROACHES:
             score_table(bt, a).to_csv(OUT_DIR / f"scores_{a}.csv")
             metrics_table(bt, a).to_csv(OUT_DIR / f"metrics_train_test_{a}.csv")
@@ -694,7 +1131,7 @@ if __name__ == "__main__":
     for a in APPROACHES:
         print(f"\n=== {a} ===")
         print(score_table(bt, a).round(3).to_string())
-    print(f"\n=== Summary (test {RANK_METRIC}, regular orders) ===")
+    print("\n=== Summary (test MAPE) ===")
     print(summary_table(bt).round(3).to_string())
     print("\n=== Final forecast ===")
     print(fc.round(0).to_string())
