@@ -152,7 +152,7 @@ def page_overview(data, feat, last_actual, bt, fc, sel):
         ("1", "Data", "Three tables: daily orders, orders by opportunity, and every quote version."),
         ("2", "Monthly series", f"Order value per complete month. Outlier orders flagged (OUTLIER_ACTION = {fp.OUTLIER_ACTION})."),
         ("3", "Features", f"{n_features(feat)} monthly features, each using only information known at the start of the month."),
-        ("4", "Approach", "3 horizons (H1, H3, H6), rolling origin: every forecast trained on data up to its origin."),
+        ("4", "Approach", f"3 horizons (H1, H3, H6), rolling origin, target mode: {fp.TARGET_MODE}" + (f" ({fp.LEVEL_WINDOW}m level)." if fp.TARGET_MODE == "ratio" else ".")),
         ("5", "Models", f"12 models. ML models use the top {fp.TOP_K_FEATURES} correlated features, SARIMAX up to {fp.SARIMAX_K}, chosen at each origin."),
         ("6", "Results", "Train vs test on your chosen test months, ranked by test MAPE."),
         ("7", "Forecast", "Best model per horizon, from the origin you choose, with a low–high range."),
@@ -271,14 +271,20 @@ def page_series(data, feat, last_actual, bt, fc, sel):
         change = f"; the latest full year is {full.iloc[-1] / full.iloc[-2] - 1:+.0%} on the one before" if len(full) >= 2 else ""
         action = {"tag": "kept in the target and only flagged", "cap": "cut down to the fence value in the target",
                   "exclude": "removed from the target"}[fp.OUTLIER_ACTION]
+        fb = feat.attrs.get("fence_before", fp.backtest_months(last_actual)[0])
+        addback_note = (
+            f" Expected removed value (**{money(fp.expected_addback(feat, last_actual))}/mo**, trailing {fp.OUTLIER_WINDOW}-month mean) "
+            f"is added back to produce the total forecast."
+            if fp.ADD_BACK_OUTLIERS and fp.OUTLIER_ACTION != "tag" else ""
+        )
         st.markdown("#### What the series shows (computed)")
         st.markdown(f"""
 1. **Fiscal quarter-end months** (Jan, Apr, Jul, Oct) hold **{q_end:.0%}** of order value; an even spread would be 33%.
    {'This quarterly push is the main pattern a model can learn.' if q_end > 0.40 else 'The quarter-end push is weak, so the seasonal features may not help much.'}
 2. **Fiscal years:** {fy_text}{change}.
 3. **Outliers:** an order (opportunity × day) is an outlier if it is above **{money(feat.attrs['outlier_fence'])}**
-   (Q3 + {fp.OUTLIER_K} × IQR of log order value). **{len(out)}** orders are flagged
-   ({out['order_value'].sum() / hist['order_value'].sum():.0%} of value). They are **{action}** (`OUTLIER_ACTION = "{fp.OUTLIER_ACTION}"`).
+   (Q3 + {fp.OUTLIER_K} × IQR of log order value, estimated before {fb:%b %Y} with no test look-ahead). **{len(out)}** orders are flagged
+   ({out['order_value'].sum() / hist['order_value'].sum():.0%} of value). They are **{action}** (`OUTLIER_ACTION = "{fp.OUTLIER_ACTION}"`).{addback_note}
 
 No fixed "large order" threshold is used: these are whale customers, so big orders are normal.
 Only orders far above the usual size are flagged.
@@ -382,10 +388,16 @@ Example: test month **{first:%b %Y}** at h = 6 → origin **{first - pd.DateOffs
     show_code(fp.settings_report, "Show the code: settings_report")
 
     st.markdown(f"#### Feature selection at one origin (top {fp.TOP_K_FEATURES})")
+    ratio_note = (
+        f" With `TARGET_MODE = 'ratio'`, ML models predict `target_value ÷ plain {fp.LEVEL_WINDOW}-month mean at origin T` "
+        f"and divide all dollar features by that same origin level, then multiply predictions back — so tree models can "
+        f"extrapolate above historical levels and feature correlations are measured against the ratio target."
+        if fp.TARGET_MODE == "ratio" else ""
+    )
     st.markdown(f"""
-At every origin and horizon, each candidate feature is ranked by its |Spearman correlation| with order value on the
+At every origin and horizon, each candidate feature is ranked by its |Spearman correlation| with the ML target on the
 **training months only**, and the top {fp.TOP_K_FEATURES} are kept. A feature more than {fp.MAX_FEATURE_CORR:.0%} correlated with
-one already picked is skipped (it would add the same information twice). Every candidate is known at the origin, so none leaks.
+one already picked is skipped (it would add the same information twice). Every candidate is known at the origin, so none leaks.{ratio_note}
 """)
     c1, c2 = st.columns(2)
     months = feat.loc[:last_actual].index[24:]
@@ -427,6 +439,12 @@ def page_models(data, feat, last_actual, bt, fc, sel):
         if group.startswith("Time series ("):
             st.caption("These use **only the past values of order value**: no pipeline, ratio or calendar features. "
                        "ARIMA has no seasonal part; ETS and SARIMA add the 3-month fiscal-quarter season.")
+        if group == "Machine learning: linear" and fp.TARGET_MODE == "ratio":
+            st.caption(f"**Target scaling (`TARGET_MODE = 'ratio'`, `LEVEL_WINDOW = {fp.LEVEL_WINDOW}`):** all 7 ML models "
+                       f"forecast `target_value ÷ plain {fp.LEVEL_WINDOW}-month mean at origin T` (with dollar features divided "
+                       f"by the same origin level), then multiply back into dollars. Using {fp.LEVEL_WINDOW} months "
+                       f"({fp.LEVEL_WINDOW // 3} fiscal quarter{'s' if fp.LEVEL_WINDOW > 3 else ''}) keeps quarterly seasonality out of the level "
+                       f"and lets tree models extrapolate during level shifts.")
         for i in range(0, len(names), 3):
             for col, name in zip(st.columns(3), names[i:i + 3]):
                 kind, desc = fp.MODEL_INFO[name]
@@ -473,7 +491,8 @@ def page_results(data, feat, last_actual, bt, fc, sel):
 
     st.markdown("#### Comparison table (ranked by test MAPE)")
     fmt = {"Train MAPE": "{:.1%}", "Test MAPE": "{:.1%}", "Gap (test / train)": "{:.2f}×", "Test MAE ($M)": "{:.3f}",
-           "Test RMSE ($M)": "{:.3f}", "Test WAPE": "{:.1%}", "Test bias": "{:+.1%}", "Train R2": "{:.2f}", "Test R2": "{:.2f}"}
+           "Test RMSE ($M)": "{:.3f}", "Test WAPE": "{:.1%}", "Test bias": "{:+.1%}", "Train R2": "{:.2f}", "Test R2": "{:.2f}",
+           "Total WAPE": "{:.1%}", "Total bias": "{:+.1%}"}
     thr = fp.overfit_threshold(t)
     styled = (t.style.format(fmt)
               .highlight_min(subset=["Test MAPE", "Test MAE ($M)", "Test RMSE ($M)", "Test WAPE"], color="#bbf7d0")
@@ -484,6 +503,7 @@ def page_results(data, feat, last_actual, bt, fc, sel):
         st.markdown("\n".join(f"- **{k}:** {v}" for k, v in METRIC_HELP.items()) + f"""
 - **Gap (test / train):** test MAPE ÷ train MAPE. The seasonal baseline cannot memorise anything, so its gap measures how different
   the test months are. **Red (> {thr:.1f}×, i.e. {fp.OVERFIT_FACTOR:.0f}× the baseline's gap) = overfitting.**
+- **Total WAPE / Total bias** (when outlier add-back is enabled): accuracy of `base forecast + expected outlier add-back` against total `order_value`.
 - **Test forecasts:** number of (test month, h) forecasts scored. With few test months, small differences in MAPE are noise.
 """)
 
@@ -576,23 +596,40 @@ def page_forecast(data, feat, last_actual, bt, fc, sel):
                     help=f"Forecast for the same months: {money(g.loc[k, 'forecast'].sum(), 1)}")
 
     hist = feat.loc[origin - pd.DateOffset(months=23):last_actual]
+    use_total = fp.ADD_BACK_OUTLIERS and fp.OUTLIER_ACTION != "tag" and "base_forecast" in g.columns
     fig = go.Figure()
-    fig.add_bar(x=hist.index, y=hist["target_value"] / 1e6, name="Actual", marker_color=GRAY)
+    if use_total:
+        fig.add_bar(x=hist.index, y=hist["order_value"] / 1e6, name="Actual (total)", marker_color=GRAY)
+    else:
+        fig.add_bar(x=hist.index, y=hist["target_value"] / 1e6, name="Actual", marker_color=GRAY)
     fig.add_scatter(x=list(g["month"]) + list(g["month"][::-1]), y=list(g["high"] / 1e6) + list(g["low"][::-1] / 1e6),
                     fill="toself", fillcolor="rgba(220,38,38,0.15)", line=dict(width=0), name="10–90% range")
-    fig.add_scatter(x=g["month"], y=g["forecast"] / 1e6, mode="lines+markers", name="Forecast", line=dict(color=RED, width=3))
+    if use_total:
+        fig.add_scatter(x=g["month"], y=g["base_forecast"] / 1e6, mode="lines+markers",
+                        name=f"Base ({fp.OUTLIER_ACTION})", line=dict(color=BLUE, width=2, dash="dot"))
+    fig.add_scatter(x=g["month"], y=g["forecast"] / 1e6, mode="lines+markers",
+                    name="Total forecast" if use_total else "Forecast", line=dict(color=RED, width=3))
     fig.add_vline(x=origin, line_dash="dot", line_color=GRAY)
     fig.update_layout(height=420, yaxis_title="Order value ($M)", legend=dict(orientation="h"))
     st.plotly_chart(fig, width="stretch")
 
-    show = g[["month", "forecast", "low", "high", "actual"]].copy()
+    if use_total:
+        show = g[["month", "base_forecast", "addback", "forecast", "low", "high", "actual"]].copy()
+        show.columns = ["month", f"Base ({fp.OUTLIER_ACTION})", "Expected add-back", "Total forecast", "Low (10%)", "High (90%)", "Actual (total)"]
+    else:
+        show = g[["month", "forecast", "low", "high", "actual"]].copy()
     show["month"] = show["month"].dt.strftime("%b %Y")
     st.dataframe(show.set_index("month").style.format(lambda v: "" if pd.isna(v) else money(v)), width="stretch")
     st.download_button("⬇️ Download these forecasts (CSV)", f.to_csv(index=False), "forecast_results.csv", "text/csv")
+    addback_line = (
+        f"\n- **Outlier add-back:** orders above the fence are forecast as an expected monthly amount "
+        f"(**{money(g['addback'].iloc[0])}/mo**, trailing {fp.OUTLIER_WINDOW}-month mean up to {origin:%b %Y}), not timed month by month."
+        if use_total else ""
+    )
     st.markdown(f"""
 #### How to read it
 - The model is the one with the lowest **test MAPE** for {approach} on the test months ({fmt_months(test_months(bt))}).
-  It is refit on data up to **{origin:%b %Y}** only.
+  It is refit on data up to **{origin:%b %Y}** only.{addback_line}
 - **Range:** the 10th–90th percentile of that model's % test errors at the same months ahead, applied to the forecast.
 - Pick an earlier origin to see how the forecast would have looked then, next to what happened.
   If that origin is before the test months end, the model choice itself has seen those months.

@@ -67,9 +67,14 @@ TRAIN_START = None           # first target month a model may learn from. None =
 
 # Outliers (instead of a fixed "large order" threshold). An order = opportunity x order day.
 OUTLIER_K = 1.5              # an order is an outlier if log(value) > Q3 + K x IQR of log(order value)
-OUTLIER_ACTION = "exclude"   # "tag"     = keep the value, only flag it
-                             # "cap"     = cut the order down to the fence value
-                             # "exclude" = drop the order from the target
+                             # (fence is estimated strictly before the first test month: no look-ahead)
+OUTLIER_ACTION = "cap"       # "tag"     = keep the value, only flag it
+                             # "cap"     = cut each outlier order down to the fence value
+                             # "exclude" = drop the outlier order from the target
+ADD_BACK_OUTLIERS = True     # True  = add back expected removed amount (excess above fence for "cap", full outlier value
+                             #         for "exclude") as a trailing mean <= origin T -> produces Total forecast
+                             # False = forecast only the capped/excluded base series (no add-back)
+OUTLIER_WINDOW = 12          # trailing months (<= origin T) averaged for the expected outlier add-back
 
 # Conversion: quotes that do not convert are closed quickly, so every quote is counted and a quote
 # counts as converted once it has an order.
@@ -81,6 +86,12 @@ USE_OPP_VALUE = True         # use total_opportunity_value_close_dt_usd in featu
 
 USE_AI_EVENT = True          # add the ai_era flag (1 from AI_EVENT on) as a candidate feature
 AI_EVENT = pd.Timestamp("2024-12-01")   # business event: step-up in opportunity volume and value (confirm the date)
+
+# Machine-learning target scaling: lets tree models extrapolate during level shifts.
+TARGET_MODE = "ratio"        # "raw"   = ML models forecast target_value ($) directly
+                             # "ratio" = ML models forecast target_value / recent level at origin T, then multiply back
+                             #           (dollar features are divided by the same origin level)
+LEVEL_WINDOW = 3             # plain rolling mean length in months at origin T (3 = one fiscal quarter, or 6)
 
 # Machine-learning features: chosen automatically at every origin from the training months only.
 TOP_K_FEATURES = 12          # how many of the most correlated features a model uses (10-13 suggested)
@@ -253,18 +264,21 @@ def _in_window(dates, month, start_back, end_back=0):
 TARGET_COLS = ["order_value", "target_value", "n_orders", "outlier_value", "outlier_n"]
 
 
-def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6) -> tuple[pd.DataFrame, pd.Timestamp]:
+def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_months=None) -> tuple[pd.DataFrame, pd.Timestamp]:
     """
     Build the monthly feature table. Row M only uses information available at the START of month M.
     Actuals end at the last COMPLETE month; anything dated after it is ignored.
+    The outlier fence and conversion lags are estimated strictly BEFORE the first test month (no look-ahead).
     Returns (features, last_actual_month). Settings used are kept in feat.attrs.
     """
     odr, oqo, uni = data["odr"], data["oqo"], data["uni"]
     last_actual = last_complete_month(odr["order_create_date"])
     cutoff = last_actual + pd.DateOffset(months=1)                 # first day that is NOT an actual
+    test_start = backtest_months(last_actual, test_months)[0]      # first test month: no look-ahead past this
     odr = odr[odr["order_create_date"] < cutoff].assign(month=lambda d: month_start(d["order_create_date"]))
     ev = order_events(oqo[oqo["order_create_date"] < cutoff])
-    fence = outlier_fence(ev)
+    ev_pre = ev[ev["order_create_date"] < test_start]
+    fence = outlier_fence(ev_pre if len(ev_pre) else ev)
     ev = tag_outliers(ev, fence)
     first = ev["order_month"].min()
     months = pd.date_range(first, last_actual + pd.DateOffset(months=extra_months), freq="MS")
@@ -323,7 +337,6 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6) -> tupl
           .merge(o[["opp", "opp_month"]].assign(opp_created=o["created"]), on="opp"))
     ce["days"] = (ce["order_create_date"] - ce["created"]).dt.days
     ce["opp_days"] = (ce["order_create_date"] - ce["opp_created"]).dt.days
-    test_start = backtest_months(last_actual)[0]
     L = conversion_lag(q, test_start)            # time to FIRST order, estimated before the first test month: no look-ahead
     rows = []
     for m in months:
@@ -426,9 +439,22 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6) -> tupl
     # Months more than 1 step past the data depend on activity not seen yet -> unknown, not zero
     unseen = feat.index > last_actual + pd.DateOffset(months=1)
     feat.loc[unseen, [c for c in feat if c not in TARGET_COLS and c not in CALENDAR_COLS]] = np.nan
-    feat.attrs.update(dropped_features=dropped.round(2).to_dict(), outlier_fence=fence, conversion_lag=L, opp_conversion_lag=L_opp,
+    feat.attrs.update(dropped_features=dropped.round(2).to_dict(), outlier_fence=fence, fence_before=test_start,
+                      conversion_lag=L, opp_conversion_lag=L_opp,
                       outlier_orders=ev[ev["is_outlier"]].sort_values("order_value", ascending=False).to_dict("records"))
     return feat, last_actual
+
+
+def expected_addback(feat: pd.DataFrame, origin: pd.Timestamp) -> float:
+    """
+    Expected monthly outlier add-back known at `origin`: trailing OUTLIER_WINDOW-month mean of
+    (order_value - target_value) over months <= origin. Equals excess above the fence for "cap",
+    full outlier value for "exclude", and 0 when ADD_BACK_OUTLIERS is False or OUTLIER_ACTION == "tag".
+    """
+    if not ADD_BACK_OUTLIERS or OUTLIER_ACTION == "tag":
+        return 0.0
+    removed = (feat["order_value"] - feat["target_value"]).loc[:origin].dropna()
+    return float(removed.tail(OUTLIER_WINDOW).mean()) if len(removed) else 0.0
 
 
 def outlier_table(feat: pd.DataFrame) -> pd.DataFrame:
@@ -540,7 +566,19 @@ def seasonal_baseline(y: pd.Series, origin: pd.Timestamp, target: pd.Timestamp) 
     return float(np.mean([y[m] for m in known[:4]])) if len(known) >= 2 else np.nan
 
 
-META_COLS = ["origin", "h", "y", "order_value"]
+META_COLS = ["origin", "h", "y", "order_value", "level"]
+
+# Dollar-denominated features in the design matrix: divided by the origin level when TARGET_MODE == "ratio"
+# (excludes dollar-weighted rates/shares such as conv_rate_value_*, opp_conv_rate_value_*, repeat_value_share_12m).
+DOLLAR_PATTERN = re.compile(
+    r"^(seasonal_baseline|target_value_.*|quotes_value_.*|new_opps_value_.*|recent_quotes_value|"
+    r"pipeline_implied_value|open_opps_value|opps_value_.*|avg_order_size_12m|(gm|discount)_value_.*)$"
+)
+
+
+def dollar_columns(columns) -> list[str]:
+    """Dollar-denominated feature columns in the design matrix (scaled by the origin level in ratio mode)."""
+    return [c for c in columns if c not in META_COLS and DOLLAR_PATTERN.fullmatch(c)]
 
 
 def origin_columns(feat: pd.DataFrame) -> list[str]:
@@ -554,8 +592,14 @@ def design_matrix(feat: pd.DataFrame, h: int) -> pd.DataFrame:
       - calendar features describe the target month M (always known)
       - lag-12 features come from M-12 (known because h <= 6 < 12)
       - every other feature comes from feature row T+1, which only uses data up to T
+      - when TARGET_MODE == "ratio", y and all dollar-denominated features are divided by `level`,
+        the plain LEVEL_WINDOW-month mean of target_value ending at origin T (uses only months <= T)
     """
+    if TARGET_MODE not in ("raw", "ratio"):
+        raise ValueError(f"TARGET_MODE must be 'raw' or 'ratio', got {TARGET_MODE!r}")
     y = feat["target_value"]
+    lvl = y.rolling(LEVEL_WINDOW, min_periods=LEVEL_WINDOW).mean()
+    lvl = lvl.where(lvl > 0)
     first = feat.index.min()
     cal = fiscal_calendar(feat.index)
     org = origin_columns(feat)
@@ -570,12 +614,17 @@ def design_matrix(feat: pd.DataFrame, h: int) -> pd.DataFrame:
         r["n_orders_lag12_target"] = feat["n_orders"].get(M - pd.DateOffset(months=12), np.nan)
         row_T1 = T + pd.DateOffset(months=1)
         r.update({c: feat.at[row_T1, c] for c in org})
+        r["level"] = lvl.get(T, np.nan)
         r["y"] = y.get(M, np.nan)
         r["order_value"] = feat["order_value"].get(M, np.nan)
         rows.append(r)
     X = pd.DataFrame(rows).set_index("target_month")
     num = X.columns.drop("origin")
     X[num] = X[num].astype(float)
+    if TARGET_MODE == "ratio":
+        dcols = dollar_columns(X.columns)
+        X[dcols] = X[dcols].div(X["level"], axis=0)
+        X["y"] = X["y"] / X["level"]
     return X
 
 
@@ -597,7 +646,8 @@ def select_features(train: pd.DataFrame, k: int | None = None) -> tuple[list[str
     """
     k = TOP_K_FEATURES if k is None else k
     cands = [c for c in train.columns if c not in META_COLS]
-    cands = [c for c in cands if train[c].notna().mean() >= 1 - MAX_NULL_SHARE and train[c].nunique() > 1]
+    cands = [c for c in cands if train[c].notna().mean() >= 1 - MAX_NULL_SHARE
+             and train[c].nunique() > 1 and not np.isclose(train[c].min(), train[c].max(), rtol=1e-9, atol=1e-12)]
     corr = train[cands].corrwith(train["y"], method="spearman").abs().dropna().sort_values(ascending=False)
     chosen = []
     for c in corr.index:
@@ -795,7 +845,11 @@ def _ml_model(make_model):
                 continue
             model = make_model().fit(train[cols], train["y"])
             target = origin + pd.DateOffset(months=h)
-            preds.append(float(model.predict(designs[h].loc[[target], cols].fillna(train[cols].median()))[0]))
+            pred = float(model.predict(designs[h].loc[[target], cols].fillna(train[cols].median()))[0])
+            if TARGET_MODE == "ratio":
+                lvl = designs[h].at[target, "level"]
+                pred = pred * lvl if pd.notna(lvl) else np.nan
+            preds.append(pred)
         return preds
     return predict
 
@@ -855,9 +909,12 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
         for T in origins:
             hs = [h for h in range(1, Hmax + 1) if T + pd.DateOffset(months=h) in S]
             preds = fn(feat, T, max(hs), designs=designs)
+            add = expected_addback(feat, T)
             for h in hs:
                 M = T + pd.DateOffset(months=h)
-                out.append(dict(model=name, set="test", origin=T, h=h, target_month=M, pred=preds[h - 1],
+                p = preds[h - 1]
+                out.append(dict(model=name, set="test", origin=T, h=h, target_month=M, pred=p,
+                                addback=add, pred_total=p + add,
                                 actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
             done += 1
             if progress:
@@ -872,8 +929,12 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
                     continue
                 model = ML_MAKERS[name]().fit(fit_rows[cols], fit_rows["y"])
                 preds = pd.Series(model.predict(fit_rows[cols]), index=fit_rows.index)
+                if TARGET_MODE == "ratio":
+                    preds = preds * fit_rows["level"]
             elif name == "Seasonal baseline":
-                preds = training_rows(designs[h], T0)["seasonal_baseline"].dropna()
+                tr = training_rows(designs[h], T0)
+                preds = pd.Series({M: seasonal_baseline(feat["target_value"], M - pd.DateOffset(months=h), M)
+                                   for M in tr.index}).dropna()
             elif name == "SARIMAX":
                 tr = training_rows(designs[h], T0)
                 y, X, _ = sarimax_inputs(feat, T0)
@@ -882,8 +943,11 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
                 tr = training_rows(designs[h], T0)
                 preds = np.expm1(TS_FITTERS[name](_history(feat, T0)).fittedvalues).reindex(tr.index).dropna()
             for M, p in preds.items():
-                out.append(dict(model=name, set="train", origin=M - pd.DateOffset(months=h), h=h, target_month=M,
-                                pred=p, actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
+                orig = M - pd.DateOffset(months=h)
+                add = expected_addback(feat, orig)
+                out.append(dict(model=name, set="train", origin=orig, h=h, target_month=M,
+                                pred=p, addback=add, pred_total=p + add,
+                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
     bt = pd.DataFrame(out)
     bt.attrs["selection"] = selection_log(designs).to_dict("records")   # attrs hold plain data only
     return bt
@@ -942,13 +1006,18 @@ def metrics_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
 
 
 def score_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
-    """Comparison table for one approach, ranked by TEST MAPE (lowest first)."""
+    """
+    Comparison table for one approach, ranked by TEST MAPE on target_value (the base/capped series, so
+    every model is judged fairly without random mega-deal timing skewing rankings). Also reports
+    Total WAPE and Total bias (base + expected outlier add-back vs total order_value).
+    """
     train, test = _approach_rows(bt, approach)
+    has_total = "pred_total" in test.columns and ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
     rows = []
     for name in MODELS:
         tr, te = train[train["model"] == name], test[test["model"] == name]
         r_tr, r_te = _metrics(tr["pred"], tr["actual"]), _metrics(te["pred"], te["actual"])
-        rows.append({
+        row = {
             "Model": name,
             "Train MAPE": r_tr["MAPE"],
             "Test MAPE": r_te["MAPE"],
@@ -960,7 +1029,12 @@ def score_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
             "Train R2": r_tr["R2"],
             "Test R2": r_te["R2"],
             "Test forecasts": int(te["pred"].notna().sum()),
-        })
+        }
+        if has_total:
+            r_tot = _metrics(te["pred_total"], te["actual_total"])
+            row["Total WAPE"] = r_tot["WAPE"]
+            row["Total bias"] = r_tot["Bias"]
+        rows.append(row)
     t = pd.DataFrame(rows).set_index("Model")
     t["Rank"] = t["Test MAPE"].rank(method="first", na_option="bottom").astype(int)
     return t.sort_values("Rank")
@@ -997,11 +1071,16 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
     """
     Forecast the months after `origin` (FORECAST_ORIGIN, default the last actual month) with the best model
     (lowest test MAPE) of each approach, using only data up to the origin.
+    When ADD_BACK_OUTLIERS is True (and OUTLIER_ACTION != "tag"), `forecast = base_forecast + addback`
+    gives the Total forecast (capped/base forecast + trailing OUTLIER_WINDOW-month expected excess/outlier
+    amount known at origin T), and actuals/ranges are on the matching total scale.
     The low-high range is the 10th-90th percentile of that model's test errors (%) at the same h.
     If the origin is before the last actual month, the actuals are shown next to the forecast.
     """
     T = forecast_origin(last_actual, origin)
     designs = make_designs(feat)
+    use_total = ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
+    add = expected_addback(feat, T)
     out = []
     for approach, H in APPROACHES.items():
         best = score_table(bt, approach).index[0]
@@ -1010,11 +1089,20 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
         for h, p in enumerate(preds, start=1):
             M = T + pd.DateOffset(months=h)
             th = test[test["h"] == h]
-            pct = ((th["actual"] - th["pred"]) / th["pred"]).dropna()
-            out.append(dict(approach=approach, model=best, origin=T, h=h, month=M, forecast=p,
-                            low=max(0.0, p * (1 + pct.quantile(0.10))) if len(pct) else np.nan,
-                            high=p * (1 + pct.quantile(0.90)) if len(pct) else np.nan,
-                            actual=feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan))
+            if use_total and "pred_total" in th.columns:
+                p_out = p + add
+                pct = ((th["actual_total"] - th["pred_total"]) / th["pred_total"]).dropna()
+                act = feat["order_value"].get(M, np.nan) if M <= last_actual else np.nan
+            else:
+                p_out = p
+                pct = ((th["actual"] - th["pred"]) / th["pred"]).dropna()
+                act = feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan
+            out.append(dict(approach=approach, model=best, origin=T, h=h, month=M,
+                            base_forecast=p, addback=add, forecast=p_out,
+                            low=max(0.0, p_out * (1 + pct.quantile(0.10))) if len(pct) else np.nan,
+                            high=p_out * (1 + pct.quantile(0.90)) if len(pct) else np.nan,
+                            actual=act,
+                            actual_base=feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan))
     for h in range(1, max(APPROACHES.values()) + 1):     # log the ML features at this origin even if no ML model won
         selected_features(designs, T, h)
     fc = pd.DataFrame(out)
@@ -1056,13 +1144,35 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
         n_train >= 24, "Under 24 training months: the ML models have little to learn from. Use fewer features or an earlier TRAIN_START.")
     add("TOP_K_FEATURES", str(TOP_K_FEATURES), f"{n_train} training rows for {TOP_K_FEATURES} features ({n_train / TOP_K_FEATURES:.1f} rows per feature)",
         n_train >= 3 * TOP_K_FEATURES, f"Fewer than 3 rows per feature: lower TOP_K_FEATURES to about {max(3, n_train // 3)}.")
+    if TARGET_MODE == "ratio":
+        dcols = dollar_columns(X1.columns)
+        add("TARGET_MODE / LEVEL_WINDOW", f"ratio, {LEVEL_WINDOW}m mean",
+            f"ML models forecast target_value / plain {LEVEL_WINDOW}-month mean at origin T, then multiply back "
+            f"({len(dcols)} dollar features divided by the same origin level)",
+            LEVEL_WINDOW % 3 == 0 and LEVEL_WINDOW in (3, 6),
+            "Use 3 or 6 months (exact fiscal quarter(s)) so seasonality does not leak into the origin level.")
+    else:
+        add("TARGET_MODE / LEVEL_WINDOW", "raw",
+            "ML models forecast raw target_value ($); tree models cannot extrapolate above training values",
+            True, "")
 
     out = outlier_table(feat)
     ev = order_events(data["oqo"][data["oqo"]["order_create_date"] < cutoff])
+    fb = feat.attrs.get("fence_before", S[0])
+    exc_sum = out["excess_value"].sum() if len(out) else 0.0
     add("OUTLIER_K / OUTLIER_ACTION", f"K = {OUTLIER_K}, action = {OUTLIER_ACTION}",
-        f"fence ${feat.attrs['outlier_fence']:,.0f} per order -> {len(out)} outlier orders ({len(out) / len(ev):.1%} of orders, "
-        f"{out['order_value'].sum() / ev['order_value'].sum():.0%} of value) in {out['order_month'].nunique()} months",
+        f"fence ${feat.attrs['outlier_fence']:,.0f} per order (estimated before {fb:%b %Y}: no test look-ahead) -> "
+        f"{len(out)} outlier orders ({len(out) / len(ev):.1%} of orders, {out['order_value'].sum() / ev['order_value'].sum():.0%} of value, "
+        f"excess ${exc_sum / 1e6:.1f}M = {exc_sum / ev['order_value'].sum():.0%} of value) in {out['order_month'].nunique()} months",
         len(out) / len(ev) <= 0.02, "More than 2% of orders flagged: the fence is too low for these customers. Raise OUTLIER_K.")
+    add_last = expected_addback(feat, last_actual)
+    add("ADD_BACK_OUTLIERS / OUTLIER_WINDOW",
+        f"{'on' if ADD_BACK_OUTLIERS else 'off'}, {OUTLIER_WINDOW}m mean",
+        f"adds back ${add_last / 1e6:.2f}M/month at origin {last_actual:%b %Y} (trailing {OUTLIER_WINDOW}m mean of "
+        f"{'excess above fence' if OUTLIER_ACTION == 'cap' else 'removed outlier value'}) -> Total forecast"
+        if ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
+        else "no add-back applied (forecast covers target_value only)",
+        True, "")
 
     q = quote_table(data["uni"], cutoff)
     c = q[q["first_order"].notna()]
@@ -1104,7 +1214,7 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
 # --------------------------------------------------------------------------------------
 def run_all(path=DATA_DIR, save=True, progress=None, months=None, origin=None):
     df = load_data(path)
-    feat, last_actual = build_features(df)
+    feat, last_actual = build_features(df, test_months=months)
     bt = run_backtest(feat, last_actual, months=months, progress=progress)
     fc = final_forecast(feat, last_actual, bt, origin=origin)
     if save:
