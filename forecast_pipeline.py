@@ -37,6 +37,7 @@ from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.tsa.stattools import kpss
 from xgboost import XGBRegressor
 
 warnings.filterwarnings("ignore")
@@ -63,6 +64,8 @@ BACKTEST_MONTHS = None       # None = the last N_BACKTEST_MONTHS complete months
 N_BACKTEST_MONTHS = 6
 FORECAST_ORIGIN = None       # last month of actuals the final forecast starts from. None = last complete month.
                              # e.g. "2026-03" -> forecasts Apr-Sep 2026 using data up to March only
+DATA_END = None              # cut ALL three tables at this month (e.g. "2026-06") BEFORE any calculation
+                             # (fence, conversion lag, level, add-back, features). None = use all complete months.
 TRAIN_START = None           # first target month a model may learn from. None = as early as the features allow.
 
 # Outliers (instead of a fixed "large order" threshold). An order = opportunity x order day.
@@ -92,11 +95,12 @@ TARGET_MODE = "ratio"        # "raw"   = ML models forecast target_value ($) dir
                              # "ratio" = ML models forecast target_value / recent level at origin T, then multiply back
                              #           (dollar features are divided by the same origin level)
 LEVEL_WINDOW = 3             # plain rolling mean length in months at origin T (3 = one fiscal quarter, or 6)
+RECENCY_HALFLIFE = None      # exponential decay half-life in months for ML sample weights (e.g. 12 or 18); None = off
 
 # Machine-learning features: chosen automatically at every origin from the training months only.
 TOP_K_FEATURES = 12          # how many of the most correlated features a model uses (10-13 suggested)
 MAX_FEATURE_CORR = 0.95      # skip a feature this correlated with one already picked (1.0 = off)
-SARIMAX_K = 10               # SARIMAX: number of features (exogenous variables), chosen like the ML features
+SARIMAX_K = 3                # SARIMAX: number of features (exogenous variables), chosen like the ML features
 SARIMAX_NO_ORDER_FEATURES = True   # SARIMAX may not use features built only from past order value / order counts
 MAX_NULL_SHARE = 0.5         # a feature blank in more than half of the training months is not a candidate
 MIN_TRAIN_ROWS = 12          # an ML model needs at least this many complete months to be fitted
@@ -264,15 +268,33 @@ def _in_window(dates, month, start_back, end_back=0):
 TARGET_COLS = ["order_value", "target_value", "n_orders", "outlier_value", "outlier_n"]
 
 
-def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_months=None) -> tuple[pd.DataFrame, pd.Timestamp]:
+def clip_data(data: dict[str, pd.DataFrame], data_end) -> dict[str, pd.DataFrame]:
+    """
+    Cut all three tables strictly before the month after `data_end` (e.g. data_end="2026-06" keeps data <= 30 Jun 2026).
+    Applied BEFORE any calculation (outlier fence, conversion lags, level, add-back, features) for a clean blind holdout.
+    """
+    if data_end is None:
+        return data
+    end_cutoff = to_month(data_end) + pd.DateOffset(months=1)
+    odr = data["odr"][data["odr"]["order_create_date"] < end_cutoff].copy()
+    oqo = data["oqo"][data["oqo"]["order_create_date"] < end_cutoff].copy()
+    uni = data["uni"][(data["uni"]["creation_dt"] < end_cutoff) & (data["uni"]["crt_4_dt"] < end_cutoff)].copy()
+    uni.loc[uni["order_create_date"] >= end_cutoff, ["order_create_date", "net_amount_usd"]] = np.nan
+    return {"odr": odr, "oqo": oqo, "uni": uni}
+
+
+def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_months=None, data_end=None) -> tuple[pd.DataFrame, pd.Timestamp]:
     """
     Build the monthly feature table. Row M only uses information available at the START of month M.
-    Actuals end at the last COMPLETE month; anything dated after it is ignored.
+    Actuals end at the last COMPLETE month (or `data_end` / DATA_END if set); anything dated after it is ignored.
     The outlier fence and conversion lags are estimated strictly BEFORE the first test month (no look-ahead).
     Returns (features, last_actual_month). Settings used are kept in feat.attrs.
     """
-    odr, oqo, uni = data["odr"], data["oqo"], data["uni"]
-    last_actual = last_complete_month(odr["order_create_date"])
+    end_cfg = data_end if data_end is not None else DATA_END
+    full_last = last_complete_month(data["odr"]["order_create_date"])
+    clipped = clip_data(data, end_cfg)
+    odr, oqo, uni = clipped["odr"], clipped["oqo"], clipped["uni"]
+    last_actual = min(to_month(end_cfg), full_last) if end_cfg is not None else full_last
     cutoff = last_actual + pd.DateOffset(months=1)                 # first day that is NOT an actual
     test_start = backtest_months(last_actual, test_months)[0]      # first test month: no look-ahead past this
     odr = odr[odr["order_create_date"] < cutoff].assign(month=lambda d: month_start(d["order_create_date"]))
@@ -388,6 +410,15 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
         r["open_opps_n"] = len(open_opps)
         if USE_OPP_VALUE:
             r["open_opps_value"] = open_opps["opp_value"].sum()
+        # short-window quote/opportunity freshness & quoting velocity (strictly < m)
+        q30 = (q["created"] >= m - pd.Timedelta(days=30)) & (q["created"] < m)
+        q_opp90 = (q["opp_created"] >= m - pd.Timedelta(days=90)) & (q["opp_created"] < m)
+        q_opp180 = q["opp_created"] <= m - pd.Timedelta(days=180)
+        o90 = (o["created"] >= m - pd.Timedelta(days=90)) & (o["created"] < m)
+        r["fresh_opp_recent_quote_value"] = q.loc[q30 & q_opp90, "quote_net"].sum()
+        r["old_opp_recent_quote_value"] = q.loc[q30 & q_opp180, "quote_net"].sum()
+        r["old_opp_recent_quote_n"] = int((q30 & q_opp180).sum())
+        r["quotes_30d_per_opps_90d"] = _ratio(int(q30.sum()), int(o90.sum()))
         rows.append(r)
     opp = pd.DataFrame(rows, index=months)
     # repeat orders: an opportunity can order more than once
@@ -400,12 +431,23 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     opp["repeat_order_share_12m"] = r12["rn"] / r12["n"].replace(0, np.nan)
     opp["repeat_value_share_12m"] = r12["rv"] / r12["v"].replace(0, np.nan)
     opp["opps_n_roll_mean3"] = new_o["n"].shift(1).rolling(3, min_periods=3).mean()
+    opp["opps_n_roll_mean6"] = new_o["n"].shift(1).rolling(6, min_periods=6).mean()
+    opp["open_opps_n_lag3"] = opp["open_opps_n"].shift(2)
+    opp["open_opps_n_lag6"] = opp["open_opps_n"].shift(5)
     if USE_OPP_VALUE:
         opp["opps_value_roll_mean3"] = new_o["value"].shift(1).rolling(3, min_periods=3).mean()
+        opp["opps_value_roll_mean6"] = new_o["value"].shift(1).rolling(6, min_periods=6).mean()
+        opp["open_opps_value_lag3"] = opp["open_opps_value"].shift(2)
+        opp["open_opps_value_lag6"] = opp["open_opps_value"].shift(5)
+        prev3 = opp["open_opps_value"].shift(3)
+        opp["pipeline_momentum_3m"] = (opp["open_opps_value"] - prev3) / prev3.where(prev3 > 0)
+        opp_med = o[o["opp_value"] > 0].groupby("opp_month")["opp_value"].median().reindex(months)
+        opp["opp_value_median_lag3"] = opp_med.shift(3)
+        opp["opp_value_median_lag6"] = opp_med.shift(6)
     early = opp.index < first + pd.DateOffset(months=L_opp + 12)
     opp.loc[early, [c for c in opp if c.startswith("opp_conv_rate")]] = np.nan
 
-    # ---- discount, gross margin, mix ----
+    # ---- discount, gross margin, pricing, mix ----
     rows = []
     for m in months:
         r = {}
@@ -423,7 +465,20 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
         r["discount_value_lag1"] = -d1["discount_amount"].sum()
         r["gm_value_roll12"] = d12["final_gross_margin"].sum()
         rows.append(r)
-    ratios = conv.join(opp).join(pd.DataFrame(rows, index=months))
+    disc_df = pd.DataFrame(rows, index=months)
+    # Unit pricing & discount momentum (lagged strictly before M; in design_matrix lagged >= h months)
+    m_odr = odr.groupby("month").agg(net=("net_amount_usd", "sum"), qty=("quantity", "sum"),
+                                     lst=("list_price", "sum"), cost=("final_total_cost", "sum"),
+                                     disc=("discount_amount", "sum")).reindex(months)
+    qty_pos = m_odr["qty"].where(m_odr["qty"] > 0)
+    asp = m_odr["net"] / qty_pos
+    disc_m = -m_odr["disc"] / m_odr["lst"].where(m_odr["lst"] > 0)
+    disc_df["asp_lag1"] = asp.shift(1)
+    disc_df["asp_mom_lag1"] = (asp.shift(1) - asp.shift(2)) / asp.shift(2).where(asp.shift(2) > 0)
+    disc_df["discount_pct_mom_lag1"] = disc_m.shift(1) - disc_m.shift(2)
+    disc_df["avg_list_price_lag1"] = (m_odr["lst"] / qty_pos).shift(1)
+    disc_df["avg_cost_price_lag1"] = (m_odr["cost"] / qty_pos).shift(1)
+    ratios = conv.join(opp).join(disc_df)
     feat = feat.join(ratios)
 
     # ---- gaps and empty features ----
@@ -445,16 +500,17 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     return feat, last_actual
 
 
-def expected_addback(feat: pd.DataFrame, origin: pd.Timestamp) -> float:
+def expected_addback(feat: pd.DataFrame, origin: pd.Timestamp, window: int | None = None) -> float:
     """
-    Expected monthly outlier add-back known at `origin`: trailing OUTLIER_WINDOW-month mean of
-    (order_value - target_value) over months <= origin. Equals excess above the fence for "cap",
+    Expected monthly outlier add-back known at `origin`: trailing `window`-month (default OUTLIER_WINDOW)
+    mean of (order_value - target_value) over months <= origin. Equals excess above the fence for "cap",
     full outlier value for "exclude", and 0 when ADD_BACK_OUTLIERS is False or OUTLIER_ACTION == "tag".
     """
     if not ADD_BACK_OUTLIERS or OUTLIER_ACTION == "tag":
         return 0.0
+    w = OUTLIER_WINDOW if window is None else int(window)
     removed = (feat["order_value"] - feat["target_value"]).loc[:origin].dropna()
-    return float(removed.tail(OUTLIER_WINDOW).mean()) if len(removed) else 0.0
+    return float(removed.tail(w).mean()) if len(removed) else 0.0
 
 
 def outlier_table(feat: pd.DataFrame) -> pd.DataFrame:
@@ -520,14 +576,27 @@ FEATURE_RULES = [
     (r"quotes_per_opp_12m$", "Opportunities", "Mean number of quote versions per opportunity, opportunities created in M-12 ... M-1."),
     (r"opp_days_to_first_quote_12m$", "Opportunities", "Mean days from opportunity creation to its first quote, opportunities created in M-12 ... M-1."),
     (r"open_opps_n$", "Opportunities", "Opportunities created in M-L_opp-1 ... M-1 with no order before M (still inside their conversion lag)."),
+    (r"open_opps_n_lag(\d+)$", "Opportunities", "open_opps_n measured {0} months before M (as of start of M-{0}+1, strictly before M)."),
     (r"open_opps_value$", "Opportunities", "Sum of opportunity value of those open opportunities. Needs USE_OPP_VALUE."),
+    (r"open_opps_value_lag(\d+)$", "Opportunities", "open_opps_value measured {0} months before M (as of start of M-{0}+1). Needs USE_OPP_VALUE."),
+    (r"pipeline_momentum_3m$", "Opportunities", "3-month relative change in open_opps_value: (open_opps_value(M) - open_opps_value(M-3)) / open_opps_value(M-3). Needs USE_OPP_VALUE."),
+    (r"opp_value_median_lag(\d+)$", "Opportunities", "Median positive opportunity value (total_opportunity_value_close_dt_usd > 0) for opportunities created in month M-{0}. Needs USE_OPP_VALUE."),
+    (r"fresh_opp_recent_quote_value$", "Quotes", "Sum of quote_net_amount for quote versions created 0-30 days before M on recent opportunities created 0-90 days before M."),
+    (r"old_opp_recent_quote_value$", "Quotes", "Sum of quote_net_amount for quote versions created 0-30 days before M on old opportunities created 180+ days before M."),
+    (r"old_opp_recent_quote_n$", "Quotes", "Count of quote versions created 0-30 days before M on old opportunities created 180+ days before M."),
+    (r"quotes_30d_per_opps_90d$", "Quotes", "Count of quote versions created 0-30 days before M / count of opportunities created 0-90 days before M."),
     (r"repeat_order_share_12m$", "Opportunities",
      "Orders in M-12 ... M-1 from an opportunity that had already ordered before / all orders in M-12 ... M-1."),
     (r"repeat_value_share_12m$", "Opportunities", "Same as repeat_order_share_12m, weighted by order value."),
-    (r"opps_n_roll_mean3$", "Opportunities", "Mean monthly count of opportunities created in M-3 ... M-1."),
-    (r"opps_value_roll_mean3$", "Opportunities", "Mean monthly opportunity value created in M-3 ... M-1. Needs USE_OPP_VALUE."),
+    (r"opps_n_roll_mean(\d+)$", "Opportunities", "Mean monthly count of opportunities created in M-{0} ... M-1."),
+    (r"opps_value_roll_mean(\d+)$", "Opportunities", "Mean monthly opportunity value created in M-{0} ... M-1. Needs USE_OPP_VALUE."),
     (r"discount_pct_(\d+)m$", "Discount", "-sum(discount_amount) / sum(list_price), ORDERS_DAILY_REF rows in M-{0} ... M-1 (discounts are negative)."),
+    (r"discount_pct_mom_lag1$", "Discount", "Month-on-month change in monthly discount % from M-2 to M-1: disc_pct(M-1) - disc_pct(M-2) (lagged >= h months in design_matrix)."),
     (r"discount_value_lag1$", "Discount", "-sum(discount_amount) of ORDERS_DAILY_REF rows in M-1."),
+    (r"asp_lag1$", "Pricing", "Average selling price in M-1: sum(net_amount_usd) / sum(quantity) from ORDERS_DAILY_REF (lagged >= h months in design_matrix)."),
+    (r"asp_mom_lag1$", "Pricing", "Month-on-month % change in ASP from M-2 to M-1: (asp(M-1) - asp(M-2)) / asp(M-2) (lagged >= h months in design_matrix)."),
+    (r"avg_list_price_lag1$", "Pricing", "Average list price per unit in M-1: sum(list_price) / sum(quantity) from ORDERS_DAILY_REF."),
+    (r"avg_cost_price_lag1$", "Pricing", "Average unit cost in M-1: sum(final_total_cost) / sum(quantity) from ORDERS_DAILY_REF."),
     (r"gm_pct_(\d+)m$", "Gross margin", "sum(final_gross_margin) / sum(net_amount_usd), ORDERS_DAILY_REF rows in M-{0} ... M-1."),
     (r"gm_value_lag1$", "Gross margin", "sum(final_gross_margin) of ORDERS_DAILY_REF rows in M-1."),
     (r"gm_value_roll12$", "Gross margin", "sum(final_gross_margin) of ORDERS_DAILY_REF rows in M-12 ... M-1."),
@@ -572,7 +641,8 @@ META_COLS = ["origin", "h", "y", "order_value", "level"]
 # (excludes dollar-weighted rates/shares such as conv_rate_value_*, opp_conv_rate_value_*, repeat_value_share_12m).
 DOLLAR_PATTERN = re.compile(
     r"^(seasonal_baseline|target_value_.*|quotes_value_.*|new_opps_value_.*|recent_quotes_value|"
-    r"pipeline_implied_value|open_opps_value|opps_value_.*|avg_order_size_12m|(gm|discount)_value_.*)$"
+    r"pipeline_implied_value|open_opps_value.*|opps_value_.*|opp_value_median_.*|"
+    r"fresh_opp_recent_quote_value|old_opp_recent_quote_value|avg_order_size_12m|(gm|discount)_value_.*)$"
 )
 
 
@@ -699,15 +769,27 @@ def model_seasonal_baseline(feat, origin, H, **_):
     return [seasonal_baseline(y, origin, origin + pd.DateOffset(months=h)) for h in range(1, H + 1)]
 
 
-ARIMA_ORDERS = [(p, 0, q) for p in range(3) for q in range(3) if p + q > 0]
+def _diff_order(y_log: pd.Series, alpha: float = 0.05) -> int:
+    """KPSS level-stationarity test on training history `y_log`: return d=1 if non-stationary (p < alpha), else d=0."""
+    s = y_log.dropna()
+    if len(s) < 12:
+        return 0
+    try:
+        _, pval, _, _ = kpss(s, regression="c", nlags="auto")
+        return 1 if pval < alpha else 0
+    except Exception:
+        return 0
 
 
 def fit_arima(y_log):
-    """Pick the ARIMA(p,0,q) with the lowest AIC (p, q in 0..2). Uses ONLY the series' own history."""
+    """Pick d in {0, 1} via KPSS, then pick the ARIMA(p,d,q) with the lowest AIC (p, q in 0..2). Own history only."""
+    d = _diff_order(y_log)
+    trend = "n" if d else "c"
+    orders = [(p, d, q) for p in range(3) for q in range(3) if p + q + d > 0]
     best = None
-    for order in ARIMA_ORDERS:
+    for order in orders:
         try:
-            fit = ARIMA(y_log, order=order, trend="c").fit()
+            fit = ARIMA(y_log, order=order, trend=trend).fit()
         except Exception:
             continue
         if best is None or fit.aic < best.aic:
@@ -724,7 +806,18 @@ def model_arima(feat, origin, H, **_):
 
 
 def fit_ets(y_log):
-    return ExponentialSmoothing(y_log, trend="add", damped_trend=True, seasonal="add", seasonal_periods=3).fit()
+    """Holt-Winters exponential smoothing on log values (3-month season): pick damped vs undamped trend by lowest AICc."""
+    best = None
+    for damped in (True, False):
+        try:
+            fit = ExponentialSmoothing(y_log, trend="add", damped_trend=damped,
+                                       seasonal="add", seasonal_periods=3).fit()
+        except Exception:
+            continue
+        score = getattr(fit, "aicc", fit.aic)
+        if best is None or score < getattr(best, "aicc", best.aic):
+            best = fit
+    return best
 
 
 def model_ets(feat, origin, H, **_):
@@ -732,7 +825,9 @@ def model_ets(feat, origin, H, **_):
 
 
 def fit_sarima(y_log):
-    return SARIMAX(y_log, order=(1, 0, 0), seasonal_order=(1, 0, 0, 3), trend="c").fit(disp=False)
+    """Seasonal ARIMA(1,d,0)(1,0,0)[3] on log values, with d in {0, 1} chosen by KPSS test."""
+    d = _diff_order(y_log)
+    return SARIMAX(y_log, order=(1, d, 0), seasonal_order=(1, 0, 0, 3), trend="n" if d else "c").fit(disp=False)
 
 
 def model_sarima(feat, origin, H, **_):
@@ -746,7 +841,7 @@ def model_sarima(feat, origin, H, **_):
 SARIMAX_CALENDAR = ["is_fy_end", "ai_era"]     # calendar candidates (the 3-month season is already in the model)
 # Short lags and 3-month features follow the quarter pattern: frozen at the origin they would repeat one month's
 # level for 6 months (and the seasonal part of the model already covers them). Only slow-moving features are used.
-SARIMAX_EXCLUDE = r".*(_lag\d+|_same_mq_mean|_roll_mean3|_3m)$"
+SARIMAX_EXCLUDE = r".*(_lag\d+|_same_mq_mean|_roll_mean3|_3m|_30d.*|_recent_quote_.*)$"
 # Features built only from past order value or order counts (SARIMAX already has the order history itself)
 ORDER_ONLY = r"(target_value|n_orders|outlier_n)_.*|avg_order_size_12m"
 
@@ -770,9 +865,11 @@ def sarimax_inputs(feat, origin, designs=None):
 
 
 def fit_sarimax(y_log, X):
+    """SARIMA(1,d,0)(1,0,0)[3] + standardized exogenous features, with d in {0, 1} chosen by KPSS test."""
+    d = _diff_order(y_log)
     mu, sd = X.mean(), X.std().replace(0, 1).fillna(1)
-    fit = SARIMAX(y_log, exog=(X - mu) / sd if len(X.columns) else None, order=(1, 0, 0),
-                  seasonal_order=(1, 0, 0, 3), trend="c").fit(disp=False)
+    fit = SARIMAX(y_log, exog=(X - mu) / sd if len(X.columns) else None, order=(1, d, 0),
+                  seasonal_order=(1, 0, 0, 3), trend="n" if d else "c").fit(disp=False)
     return fit, mu, sd
 
 
@@ -835,6 +932,24 @@ ML_MAKERS = {
 TS_FITTERS = {"ARIMA": fit_arima, "ETS": fit_ets, "SARIMA": fit_sarima}   # univariate time-series models
 
 
+def _sample_weights(index: pd.DatetimeIndex, origin: pd.Timestamp) -> np.ndarray | None:
+    """Exponential recency weights with half-life RECENCY_HALFLIFE (months) relative to `origin`. None = equal weights."""
+    if not RECENCY_HALFLIFE:
+        return None
+    age = np.maximum(0.0, np.asarray((origin.year - index.year) * 12 + (origin.month - index.month), dtype=float))
+    return np.asarray(np.power(0.5, age / float(RECENCY_HALFLIFE)), dtype=float)
+
+
+def _fit_ml(make_model, X: pd.DataFrame, y: pd.Series, weights: np.ndarray | None = None):
+    model = make_model()
+    if weights is None:
+        return model.fit(X, y)
+    if hasattr(model, "steps"):
+        step = model.steps[-1][0]
+        return model.fit(X, y, **{f"{step}__sample_weight": weights})
+    return model.fit(X, y, sample_weight=weights)
+
+
 def _ml_model(make_model):
     def predict(feat, origin, H, designs):
         preds = []
@@ -843,7 +958,8 @@ def _ml_model(make_model):
             if len(train) < MIN_TRAIN_ROWS or not cols:
                 preds.append(np.nan)           # not enough complete months yet: no forecast
                 continue
-            model = make_model().fit(train[cols], train["y"])
+            w = _sample_weights(train.index, origin)
+            model = _fit_ml(make_model, train[cols], train["y"], w)
             target = origin + pd.DateOffset(months=h)
             pred = float(model.predict(designs[h].loc[[target], cols].fillna(train[cols].median()))[0])
             if TARGET_MODE == "ratio":
@@ -865,10 +981,10 @@ MODELS = {
 
 MODEL_INFO = {
     "Seasonal baseline": ("Simple rule", "Average of the last 4 months in the same position of the fiscal quarter (quarter-end months Jan/Apr/Jul/Oct together). The benchmark every model must beat."),
-    "ARIMA": ("Time series, own history only", "ARIMA(p,0,q) on log values, order picked by lowest AIC. Uses no features and no seasonality: only the series' own past values and errors."),
-    "ETS": ("Time series", "Holt-Winters exponential smoothing on log values, damped trend + 3-month (fiscal quarter) season."),
-    "SARIMA": ("Time series", "Seasonal ARIMA(1,0,0)(1,0,0)[3] on log values: last month + same month last quarter."),
-    "SARIMAX": ("Time series with features", "The SARIMA model plus up to SARIMAX_K = 10 slow-moving features most correlated with order value (6- and 12-month windows, rates, shares; no features built only from past orders; chosen at each origin on training months only). Calendar flags are known ahead; other features are held at their value at the origin."),
+    "ARIMA": ("Time series, own history only", "ARIMA(p,d,q) on log values: d in {0, 1} chosen by KPSS stationarity test at each origin, then (p, q) picked by lowest AIC. Own history only, no seasonality."),
+    "ETS": ("Time series", "Holt-Winters exponential smoothing on log values with 3-month (fiscal quarter) season: chooses damped vs undamped additive trend by lowest AICc at each origin."),
+    "SARIMA": ("Time series", "Seasonal ARIMA(1,d,0)(1,0,0)[3] on log values, with d in {0, 1} chosen by KPSS test at each origin so level shifts do not revert to older years."),
+    "SARIMAX": ("Time series with features", "The KPSS-differenced SARIMA model plus up to SARIMAX_K (default 3) slow-moving features most correlated with order value (6- and 12-month windows, rates, shares; no features built only from past orders; chosen at each origin on training months only). Calendar flags are known ahead; other features are held at their value at the origin."),
     "Linear regression": ("Machine learning, linear", "Ordinary least squares on the selected features, with no penalty. Shows what happens without shrinkage."),
     "Ridge": ("Machine learning, linear", "Linear regression with a penalty that shrinks weak features (strength chosen by cross-validation)."),
     "Random forest": ("Machine learning, trees", "Average of 200 decision trees, each on a random sample of rows/features."),
@@ -927,7 +1043,8 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
                 cols, fit_rows, _ = selected_features(designs, T0, h)
                 if len(fit_rows) < MIN_TRAIN_ROWS or not cols:
                     continue
-                model = ML_MAKERS[name]().fit(fit_rows[cols], fit_rows["y"])
+                w = _sample_weights(fit_rows.index, T0)
+                model = _fit_ml(ML_MAKERS[name], fit_rows[cols], fit_rows["y"], w)
                 preds = pd.Series(model.predict(fit_rows[cols]), index=fit_rows.index)
                 if TARGET_MODE == "ratio":
                     preds = preds * fit_rows["level"]
@@ -938,10 +1055,14 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
             elif name == "SARIMAX":
                 tr = training_rows(designs[h], T0)
                 y, X, _ = sarimax_inputs(feat, T0)
-                preds = np.expm1(fit_sarimax(y, X)[0].fittedvalues).reindex(tr.index).dropna()
+                fit, _, _ = fit_sarimax(y, X)
+                d = fit.model.k_diff
+                preds = np.expm1(fit.fittedvalues.iloc[d:]).reindex(tr.index).dropna()
             else:   # ARIMA / ETS / SARIMA: in-sample one-step fitted values
                 tr = training_rows(designs[h], T0)
-                preds = np.expm1(TS_FITTERS[name](_history(feat, T0)).fittedvalues).reindex(tr.index).dropna()
+                fit = TS_FITTERS[name](_history(feat, T0))
+                d = getattr(getattr(fit, "model", None), "k_diff", 0)
+                preds = np.expm1(fit.fittedvalues.iloc[d:]).reindex(tr.index).dropna()
             for M, p in preds.items():
                 orig = M - pd.DateOffset(months=h)
                 add = expected_addback(feat, orig)
@@ -1074,7 +1195,9 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
     When ADD_BACK_OUTLIERS is True (and OUTLIER_ACTION != "tag"), `forecast = base_forecast + addback`
     gives the Total forecast (capped/base forecast + trailing OUTLIER_WINDOW-month expected excess/outlier
     amount known at origin T), and actuals/ranges are on the matching total scale.
-    The low-high range is the 10th-90th percentile of that model's test errors (%) at the same h.
+    Intervals (`low`, `high`) are the 10th-90th percentiles of % test errors at the same h applied to `forecast`,
+    and `forecast_adj = forecast * (1 + median % test error)` is the median-adjusted forecast (so `low <= forecast_adj <= high`
+    always holds, with the raw `forecast` shown right next to it).
     If the origin is before the last actual month, the actuals are shown next to the forecast.
     """
     T = forecast_origin(last_actual, origin)
@@ -1097,10 +1220,16 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
                 p_out = p
                 pct = ((th["actual"] - th["pred"]) / th["pred"]).dropna()
                 act = feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan
+            if len(pct):
+                med = float(pct.median())
+                low = max(0.0, p_out * (1 + float(pct.quantile(0.10))))
+                adj = max(0.0, p_out * (1 + med))
+                high = p_out * (1 + float(pct.quantile(0.90)))
+            else:
+                low = high = adj = np.nan
             out.append(dict(approach=approach, model=best, origin=T, h=h, month=M,
                             base_forecast=p, addback=add, forecast=p_out,
-                            low=max(0.0, p_out * (1 + pct.quantile(0.10))) if len(pct) else np.nan,
-                            high=p_out * (1 + pct.quantile(0.90)) if len(pct) else np.nan,
+                            forecast_adj=adj, low=low, high=high,
                             actual=act,
                             actual_base=feat["target_value"].get(M, np.nan) if M <= last_actual else np.nan))
     for h in range(1, max(APPROACHES.values()) + 1):     # log the ML features at this origin even if no ML model won
@@ -1108,6 +1237,149 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
     fc = pd.DataFrame(out)
     fc.attrs["selection"] = selection_log(designs).to_dict("records")
     return fc
+
+
+# --------------------------------------------------------------------------------------
+# 9. Diagnostics & comparisons (Items 4, 6, 7, 8)
+# --------------------------------------------------------------------------------------
+def backtest_detail_table(bt: pd.DataFrame, approach: str, h: int | None = None) -> pd.DataFrame:
+    """
+    Item 6: Forecast vs actual for every test month, one table per approach (using the approach's best model
+    at horizon h = APPROACHES[approach] by default).
+    Columns: target_month, origin, model, base_forecast, addback, total, adjusted, low, high,
+             actual_total, actual_capped, error_pct, outside_range.
+    Intervals use leave-one-out empirical 10th/50th/90th % errors at the same h (so low <= adjusted <= high).
+    """
+    h = APPROACHES[approach] if h is None else int(h)
+    best = score_table(bt, approach).index[0]
+    th = bt[(bt["set"] == "test") & (bt["model"] == best) & (bt["h"] == h)].sort_values("target_month")
+    use_total = ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag" and "pred_total" in th.columns
+    rows = []
+    for _, r in th.iterrows():
+        other = th[th["target_month"] != r["target_month"]]
+        ref = other if len(other) >= 2 else th
+        base = float(r["pred"])
+        add = float(r["addback"]) if "addback" in r and pd.notna(r["addback"]) else 0.0
+        tot = float(r["pred_total"]) if use_total else base
+        act_tot = float(r["actual_total"])
+        act_cap = float(r["actual"])
+        if use_total:
+            pct = ((ref["actual_total"] - ref["pred_total"]) / ref["pred_total"]).dropna()
+            ref_actual = act_tot
+        else:
+            pct = ((ref["actual"] - ref["pred"]) / ref["pred"]).dropna()
+            ref_actual = act_cap
+        low = max(0.0, tot * (1 + float(pct.quantile(0.10)))) if len(pct) else np.nan
+        adj = max(0.0, tot * (1 + float(pct.median()))) if len(pct) else np.nan
+        high = tot * (1 + float(pct.quantile(0.90))) if len(pct) else np.nan
+        err_pct = (tot - ref_actual) / ref_actual if ref_actual > 0 else np.nan
+        outside = bool((ref_actual < low) or (ref_actual > high)) if pd.notna(low) and pd.notna(high) else False
+        rows.append(dict(
+            target_month=r["target_month"], origin=r["origin"], model=best,
+            base_forecast=base, addback=add, total=tot, adjusted=adj,
+            low=low, high=high, actual_total=act_tot, actual_capped=act_cap,
+            error_pct=err_pct, outside_range=outside,
+        ))
+    return pd.DataFrame(rows)
+
+
+def compare_addback_windows(feat: pd.DataFrame, bt: pd.DataFrame, windows=(12, 6)) -> pd.DataFrame:
+    """
+    Item 8: Compare trailing add-back windows (default 12m vs 6m) on Total MAPE / WAPE / Bias
+    for the best model of each approach, using the existing backtest base predictions.
+    """
+    test = bt[bt["set"] == "test"].copy()
+    last_actual = feat["order_value"].dropna().index.max()
+    best_by_a = {a: score_table(bt, a).index[0] for a in APPROACHES}
+    rows = []
+    for w in windows:
+        add_map = {T: expected_addback(feat, T, window=w) for T in test["origin"].unique()}
+        tw = test.assign(pred_tot=test["pred"] + test["origin"].map(add_map))
+        row = {"Window (months)": int(w), "Add-back at last actual ($M)": expected_addback(feat, last_actual, window=w) / 1e6}
+        mapes = []
+        for a, H in APPROACHES.items():
+            sub = tw[(tw["model"] == best_by_a[a]) & (tw["h"] <= H)]
+            m = _metrics(sub["pred_tot"], sub["actual_total"])
+            row[f"{a} Total MAPE"] = m["MAPE"]
+            row[f"{a} Total Bias"] = m["Bias"]
+            mapes.append(m["MAPE"])
+        row["Mean Total MAPE"] = float(np.nanmean(mapes))
+        rows.append(row)
+    res = pd.DataFrame(rows)
+    if len(res):
+        best_idx = res["Mean Total MAPE"].idxmin()
+        res["Winner"] = ["Best" if i == best_idx else "" for i in res.index]
+    return res
+
+
+def outlier_k_sensitivity(data: dict[str, pd.DataFrame], ks=(1.5, 2.0, 2.5), months=None, data_end=None,
+                          existing: tuple[pd.DataFrame, pd.Timestamp, pd.DataFrame] | None = None,
+                          progress=None) -> pd.DataFrame:
+    """
+    Item 4: Run OUTLIER_K sensitivity (default k = 1.5, 2.0, 2.5), reporting fence, orders capped,
+    value capped (excess above fence), and best-model Test MAPE (capped & total) per approach.
+    Optionally pass `existing=(feat, last_actual, bt)` to reuse the already-computed run for the current OUTLIER_K.
+    """
+    global OUTLIER_K
+    orig_k = OUTLIER_K
+    rows = []
+    try:
+        for idx_k, k in enumerate(ks):
+            if existing is not None and np.isclose(float(k), float(orig_k)):
+                feat_k, last_k, bt_k = existing
+            else:
+                OUTLIER_K = float(k)
+                feat_k, last_k = build_features(data, test_months=months, data_end=data_end)
+                bt_k = run_backtest(feat_k, last_k, months=months,
+                                    progress=(lambda p, m, i=idx_k: progress((i + p) / len(ks), f"K={k}: {m}")) if progress else None)
+            out_k = outlier_table(feat_k)
+            hist_k = feat_k.loc[:last_k]
+            exc_val = out_k["excess_value"].sum() if len(out_k) else 0.0
+            out_val = out_k["order_value"].sum() if len(out_k) else 0.0
+            row = {
+                "OUTLIER_K": float(k),
+                "Fence ($M)": feat_k.attrs["outlier_fence"] / 1e6,
+                "Orders capped": len(out_k),
+                "Value capped ($M)": exc_val / 1e6,
+                "Outlier orders value ($M)": out_val / 1e6,
+                "Capped % of value": exc_val / hist_k["order_value"].sum(),
+            }
+            for a in APPROACHES:
+                st_a = score_table(bt_k, a)
+                best = st_a.index[0]
+                row[f"{a} Best"] = best
+                row[f"{a} Test MAPE"] = st_a.loc[best, "Test MAPE"]
+                sub = bt_k[(bt_k["set"] == "test") & (bt_k["model"] == best) & (bt_k["h"] <= APPROACHES[a])]
+                row[f"{a} Total MAPE"] = _metrics(sub["pred_total"], sub["actual_total"])["MAPE"]
+            rows.append(row)
+    finally:
+        OUTLIER_K = orig_k
+    return pd.DataFrame(rows)
+
+
+def run_cutoff_holdout(data: dict[str, pd.DataFrame], data_end: str = "2026-06", months=None,
+                       progress=None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Item 7: Cut ALL three tables at `data_end` (e.g. '2026-06') before any calculation (fence, lags, level,
+    add-back, features), backtest on the last N_BACKTEST_MONTHS up to `data_end` (Jan-Jun 2026), forecast from
+    `data_end`, and compare the holdout months (Jul-Sep 2026) against true unclipped actuals.
+    Returns (holdout_forecast, holdout_summary_mape, holdout_bt).
+    """
+    feat_cut, last_cut = build_features(data, test_months=months, data_end=data_end)
+    bt_cut = run_backtest(feat_cut, last_cut, months=months, progress=progress)
+    fc_cut = final_forecast(feat_cut, last_cut, bt_cut, origin=last_cut)
+    # Attach true unclipped actuals from the full dataset for months after `data_end` (e.g. Jul-Sep 2026)
+    feat_full, full_last = build_features(data, data_end=None)
+    fc_cut["actual_total"] = fc_cut["month"].map(feat_full.loc[:full_last, "order_value"])
+    fc_cut["actual_capped"] = fc_cut["month"].map(feat_full.loc[:full_last, "target_value"])
+    fc_cut["actual"] = fc_cut["actual_total"]
+    fc_cut["error_pct"] = (fc_cut["forecast"] - fc_cut["actual_total"]) / fc_cut["actual_total"]
+    fc_cut["adj_error_pct"] = (fc_cut["forecast_adj"] - fc_cut["actual_total"]) / fc_cut["actual_total"]
+    has_act = fc_cut["actual_total"].notna()
+    fc_cut["outside_range"] = np.where(
+        has_act, (fc_cut["actual_total"] < fc_cut["low"]) | (fc_cut["actual_total"] > fc_cut["high"]), np.nan
+    )
+    return fc_cut, summary_table(bt_cut), bt_cut
 
 
 # --------------------------------------------------------------------------------------
@@ -1127,7 +1399,9 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
     cutoff = last_actual + pd.DateOffset(months=1)
     hist = feat.loc[:last_actual]
     last_day = data["odr"]["order_create_date"].max()
-    add("Actuals end", f"{last_actual:%b %Y}", f"last order date {last_day:%d %b %Y}; an incomplete last month is dropped automatically",
+    add("Actuals end / DATA_END", f"{last_actual:%b %Y} (DATA_END = {DATA_END or 'None'})",
+        f"last order date {last_day:%d %b %Y}; an incomplete last month is dropped automatically"
+        + (f"; all tables clipped <= {DATA_END} before any calculation" if DATA_END else ""),
         True, "")
 
     S = backtest_months(last_actual)
@@ -1155,6 +1429,10 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
         add("TARGET_MODE / LEVEL_WINDOW", "raw",
             "ML models forecast raw target_value ($); tree models cannot extrapolate above training values",
             True, "")
+    add("RECENCY_HALFLIFE", f"{RECENCY_HALFLIFE}m" if RECENCY_HALFLIFE else "off (None)",
+        f"exponential decay ML sample weights: row {RECENCY_HALFLIFE} months before origin gets 0.5x weight"
+        if RECENCY_HALFLIFE else "equal weight on all training months (set 12 or 18 to weight recent months higher)",
+        True, "")
 
     out = outlier_table(feat)
     ev = order_events(data["oqo"][data["oqo"]["order_create_date"] < cutoff])
@@ -1212,9 +1490,9 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
 
 
 # --------------------------------------------------------------------------------------
-def run_all(path=DATA_DIR, save=True, progress=None, months=None, origin=None):
+def run_all(path=DATA_DIR, save=True, progress=None, months=None, origin=None, data_end=None):
     df = load_data(path)
-    feat, last_actual = build_features(df, test_months=months)
+    feat, last_actual = build_features(df, test_months=months, data_end=data_end)
     bt = run_backtest(feat, last_actual, months=months, progress=progress)
     fc = final_forecast(feat, last_actual, bt, origin=origin)
     if save:
@@ -1229,7 +1507,9 @@ def run_all(path=DATA_DIR, save=True, progress=None, months=None, origin=None):
         for a in APPROACHES:
             score_table(bt, a).to_csv(OUT_DIR / f"scores_{a}.csv")
             metrics_table(bt, a).to_csv(OUT_DIR / f"metrics_train_test_{a}.csv")
+            backtest_detail_table(bt, a).to_csv(OUT_DIR / f"backtest_detail_{a}.csv", index=False)
         summary_table(bt).to_csv(OUT_DIR / "scores_summary.csv")
+        compare_addback_windows(feat, bt).to_csv(OUT_DIR / "addback_window_comparison.csv", index=False)
     return df, feat, last_actual, bt, fc
 
 

@@ -423,10 +423,10 @@ def page_models(data, feat, last_actual, bt, fc, sel):
     step_header(5, "The twelve models", "From a simple rule to machine learning. All forecast the same target.")
     code_for = {
         "Seasonal baseline": [fp.model_seasonal_baseline],
-        "ARIMA": [fp.fit_arima, fp.model_arima],
+        "ARIMA": [fp._diff_order, fp.fit_arima, fp.model_arima],
         "ETS": [fp.fit_ets, fp.model_ets],
-        "SARIMA": [fp.fit_sarima, fp.model_sarima],
-        "SARIMAX": [fp.sarimax_inputs, fp.fit_sarimax, fp.model_sarimax],
+        "SARIMA": [fp._diff_order, fp.fit_sarima, fp.model_sarima],
+        "SARIMAX": [fp._diff_order, fp.sarimax_inputs, fp.fit_sarimax, fp.model_sarimax],
         **{n: [m, fp._ml_model] for n, m in fp.ML_MAKERS.items()},
     }
     for group, names in MODEL_GROUPS.items():
@@ -439,12 +439,18 @@ def page_models(data, feat, last_actual, bt, fc, sel):
         if group.startswith("Time series ("):
             st.caption("These use **only the past values of order value**: no pipeline, ratio or calendar features. "
                        "ARIMA has no seasonal part; ETS and SARIMA add the 3-month fiscal-quarter season.")
-        if group == "Machine learning: linear" and fp.TARGET_MODE == "ratio":
-            st.caption(f"**Target scaling (`TARGET_MODE = 'ratio'`, `LEVEL_WINDOW = {fp.LEVEL_WINDOW}`):** all 7 ML models "
-                       f"forecast `target_value ÷ plain {fp.LEVEL_WINDOW}-month mean at origin T` (with dollar features divided "
-                       f"by the same origin level), then multiply back into dollars. Using {fp.LEVEL_WINDOW} months "
-                       f"({fp.LEVEL_WINDOW // 3} fiscal quarter{'s' if fp.LEVEL_WINDOW > 3 else ''}) keeps quarterly seasonality out of the level "
-                       f"and lets tree models extrapolate during level shifts.")
+        if group == "Machine learning: linear":
+            notes = []
+            if fp.TARGET_MODE == "ratio":
+                notes.append(f"**Target scaling (`TARGET_MODE = 'ratio'`, `LEVEL_WINDOW = {fp.LEVEL_WINDOW}`):** all 7 ML models "
+                             f"forecast `target_value ÷ plain {fp.LEVEL_WINDOW}-month mean at origin T` (with dollar features divided "
+                             f"by the same origin level), then multiply back into dollars.")
+            if fp.RECENCY_HALFLIFE:
+                notes.append(f"**Recency weights (`RECENCY_HALFLIFE = {fp.RECENCY_HALFLIFE}`m):** training rows decay exponentially "
+                             f"(0.5× weight every {fp.RECENCY_HALFLIFE} months before origin).")
+            else:
+                notes.append("**Recency weights:** off (`RECENCY_HALFLIFE = None`; equal training weights).")
+            st.caption(" ".join(notes))
         for i in range(0, len(names), 3):
             for col, name in zip(st.columns(3), names[i:i + 3]):
                 kind, desc = fp.MODEL_INFO[name]
@@ -536,7 +542,65 @@ def page_results(data, feat, last_actual, bt, fc, sel):
     summary = fp.summary_table(bt)
     st.dataframe(summary.style.format("{:.1%}").highlight_min(axis=0, color="#bbf7d0"), width="stretch")
 
-    st.markdown("#### Actual vs forecast (test months)")
+    st.markdown(f"#### Backtest forecast vs actual: {approach} (best model, h = {fp.APPROACHES[approach]})")
+    dt = fp.backtest_detail_table(bt, approach)
+    if len(dt):
+        fig_d = go.Figure()
+        fig_d.add_bar(x=dt["target_month"], y=dt["actual_total"] / 1e6, name="Actual total", marker_color=GRAY)
+        fig_d.add_scatter(x=list(dt["target_month"]) + list(dt["target_month"][::-1]),
+                          y=list(dt["high"] / 1e6) + list(dt["low"][::-1] / 1e6),
+                          fill="toself", fillcolor="rgba(220,38,38,0.15)", line=dict(width=0), name="10–90% range")
+        fig_d.add_scatter(x=dt["target_month"], y=dt["total"] / 1e6, mode="lines+markers",
+                          name=f"Total forecast ({dt['model'].iloc[0]})", line=dict(color=RED, width=2.5))
+        fig_d.add_scatter(x=dt["target_month"], y=dt["adjusted"] / 1e6, mode="lines+markers",
+                          name="Median-adjusted", line=dict(color=GREEN, width=2, dash="dash"))
+        out_rows = dt[dt["outside_range"]]
+        if len(out_rows):
+            fig_d.add_scatter(x=out_rows["target_month"], y=out_rows["actual_total"] / 1e6, mode="markers",
+                              name="Outside range", marker=dict(color=RED, size=12, symbol="x"))
+        fig_d.update_layout(height=360, yaxis_title="Order value ($M)", legend=dict(orientation="h"))
+        st.plotly_chart(fig_d, width="stretch")
+
+        view_d = dt.copy()
+        view_d["Month"] = pd.to_datetime(view_d["target_month"]).dt.strftime("%b %Y")
+        view_d["Range check"] = np.where(view_d["outside_range"], "Outside", "OK")
+        cols_d = ["Month", "base_forecast", "addback", "total", "adjusted", "low", "high",
+                  "actual_total", "actual_capped", "error_pct", "Range check"]
+        view_d = view_d[cols_d].rename(columns={
+            "base_forecast": "Base forecast", "addback": "Add-back", "total": "Total", "adjusted": "Adjusted",
+            "low": "Low", "high": "High", "actual_total": "Actual total", "actual_capped": "Actual capped",
+            "error_pct": "Error %",
+        })
+        mcols = ["Base forecast", "Add-back", "Total", "Adjusted", "Low", "High", "Actual total", "Actual capped"]
+        fmts = {c: (lambda v: "" if pd.isna(v) else money(v)) for c in mcols}
+        fmts["Error %"] = "{:+.1%}"
+        st.dataframe(view_d.set_index("Month").style.format(fmts)
+                     .map(lambda v: "background-color:#fecaca;color:#991b1b;font-weight:600" if v == "Outside" else "",
+                          subset=["Range check"]),
+                     width="stretch")
+        n_out = int(dt["outside_range"].sum())
+        st.caption(f"Best model: **{dt['model'].iloc[0]}** at h = {fp.APPROACHES[approach]}. "
+                   f"**{n_out} of {len(dt)}** test months fell outside the 10–90% range.")
+
+    st.markdown("#### Add-back window comparison (12m vs 6m)")
+    cmp_w = fp.compare_addback_windows(feat, bt, windows=(12, 6))
+    w_fmt = {"Add-back at last actual ($M)": "${:.2f}M", "Mean Total MAPE": "{:.1%}",
+             **{f"{a} Total MAPE": "{:.1%}" for a in fp.APPROACHES},
+             **{f"{a} Total Bias": "{:+.1%}" for a in fp.APPROACHES}}
+    st.dataframe(cmp_w.style.format(w_fmt)
+                 .map(lambda v: "background-color:#bbf7d0;font-weight:600" if v == "Best" else "", subset=["Winner"]),
+                 width="stretch", hide_index=True)
+
+    k_file = OUT / "outlier_k_sensitivity.csv"
+    if k_file.exists():
+        st.markdown("#### OUTLIER_K sensitivity (1.5 vs 2.0 vs 2.5)")
+        kf = pd.read_csv(k_file)
+        k_fmt = {"OUTLIER_K": "{:.1f}", "Fence ($M)": "${:.2f}M", "Value capped ($M)": "${:.2f}M",
+                 "Outlier orders value ($M)": "${:.2f}M", "Capped % of value": "{:.1%}",
+                 **{c: "{:.1%}" for c in kf.columns if "MAPE" in c}}
+        st.dataframe(kf.style.format(k_fmt), width="stretch", hide_index=True)
+
+    st.markdown("#### Actual vs forecast (compare multiple models)")
     c1, c2 = st.columns([2, 1])
     picks = c1.multiselect("Models", list(fp.MODELS), default=list(dict.fromkeys([t.index[0], "Seasonal baseline", "Ridge"])))
     h = c2.selectbox("Months ahead", range(1, fp.APPROACHES[approach] + 1))
@@ -609,15 +673,24 @@ def page_forecast(data, feat, last_actual, bt, fc, sel):
                         name=f"Base ({fp.OUTLIER_ACTION})", line=dict(color=BLUE, width=2, dash="dot"))
     fig.add_scatter(x=g["month"], y=g["forecast"] / 1e6, mode="lines+markers",
                     name="Total forecast" if use_total else "Forecast", line=dict(color=RED, width=3))
+    if "forecast_adj" in g.columns and g["forecast_adj"].notna().any():
+        fig.add_scatter(x=g["month"], y=g["forecast_adj"] / 1e6, mode="lines+markers",
+                        name="Median-adjusted", line=dict(color=GREEN, width=2, dash="dash"))
     fig.add_vline(x=origin, line_dash="dot", line_color=GRAY)
     fig.update_layout(height=420, yaxis_title="Order value ($M)", legend=dict(orientation="h"))
     st.plotly_chart(fig, width="stretch")
 
+    has_adj = "forecast_adj" in g.columns
     if use_total:
-        show = g[["month", "base_forecast", "addback", "forecast", "low", "high", "actual"]].copy()
-        show.columns = ["month", f"Base ({fp.OUTLIER_ACTION})", "Expected add-back", "Total forecast", "Low (10%)", "High (90%)", "Actual (total)"]
+        cols_t = ["month", "base_forecast", "addback", "forecast"] + (["forecast_adj"] if has_adj else []) + ["low", "high", "actual"]
+        show = g[cols_t].copy()
+        show.columns = (["month", f"Base ({fp.OUTLIER_ACTION})", "Expected add-back", "Total forecast"]
+                        + (["Median-adjusted"] if has_adj else [])
+                        + ["Low (10%)", "High (90%)", "Actual (total)"])
     else:
-        show = g[["month", "forecast", "low", "high", "actual"]].copy()
+        cols_t = ["month", "forecast"] + (["forecast_adj"] if has_adj else []) + ["low", "high", "actual"]
+        show = g[cols_t].copy()
+        show.columns = ["month", "Forecast"] + (["Median-adjusted"] if has_adj else []) + ["Low (10%)", "High (90%)", "Actual"]
     show["month"] = show["month"].dt.strftime("%b %Y")
     st.dataframe(show.set_index("month").style.format(lambda v: "" if pd.isna(v) else money(v)), width="stretch")
     st.download_button("⬇️ Download these forecasts (CSV)", f.to_csv(index=False), "forecast_results.csv", "text/csv")
@@ -630,10 +703,34 @@ def page_forecast(data, feat, last_actual, bt, fc, sel):
 #### How to read it
 - The model is the one with the lowest **test MAPE** for {approach} on the test months ({fmt_months(test_months(bt))}).
   It is refit on data up to **{origin:%b %Y}** only.{addback_line}
-- **Range:** the 10th–90th percentile of that model's % test errors at the same months ahead, applied to the forecast.
+- **Median-adjusted range:** `Median-adjusted = forecast × (1 + median % test error)`. `Low` (10th) and `High` (90th) come from
+  the same % test error distribution, so **`Low ≤ Median-adjusted ≤ High`** always holds, with the raw forecast shown next to it.
 - Pick an earlier origin to see how the forecast would have looked then, next to what happened.
   If that origin is before the test months end, the model choice itself has seen those months.
 """)
+    cut_file = OUT / "cutoff_holdout_forecast.csv"
+    if cut_file.exists():
+        with st.expander("📅 Blind DATA_END cutoff holdout (cut at Jun 2026 → Jul–Sep 2026 vs actuals)", expanded=False):
+            cf = pd.read_csv(cut_file, parse_dates=["origin", "month"])
+            cg = cf[(cf["approach"] == approach) & cf["actual_total"].notna()].copy()
+            if len(cg):
+                cg["Month"] = cg["month"].dt.strftime("%b %Y")
+                cg["Range check"] = np.where(cg["outside_range"] == True, "Outside", "OK")
+                cols_c = ["Month", "model", "base_forecast", "addback", "forecast", "forecast_adj",
+                          "low", "high", "actual_total", "actual_capped", "error_pct", "Range check"]
+                cg = cg[[c for c in cols_c if c in cg.columns]].rename(columns={
+                    "model": "Model", "base_forecast": "Base", "addback": "Add-back", "forecast": "Raw total",
+                    "forecast_adj": "Adjusted", "low": "Low", "high": "High", "actual_total": "Actual total",
+                    "actual_capped": "Actual capped", "error_pct": "Error %",
+                })
+                mcols = [c for c in ["Base", "Add-back", "Raw total", "Adjusted", "Low", "High", "Actual total", "Actual capped"] if c in cg.columns]
+                cfmt = {c: (lambda v: "" if pd.isna(v) else money(v)) for c in mcols}
+                if "Error %" in cg.columns:
+                    cfmt["Error %"] = "{:+.1%}"
+                st.dataframe(cg.set_index("Month").style.format(cfmt)
+                             .map(lambda v: "background-color:#fecaca;color:#991b1b;font-weight:600" if v == "Outside" else "",
+                                  subset=["Range check"]),
+                             width="stretch")
     show_code(fp.final_forecast, "Show the code: final_forecast")
 
 
