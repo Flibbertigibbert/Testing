@@ -78,6 +78,10 @@ ADD_BACK_OUTLIERS = True     # True  = add back expected removed amount (excess 
                              #         for "exclude") as a trailing mean <= origin T -> produces Total forecast
                              # False = forecast only the capped/excluded base series (no add-back)
 OUTLIER_WINDOW = 12          # trailing months (<= origin T) averaged for the expected outlier add-back
+ONE_OFF_ORDERS = []          # list of (opportunity_id_on_header, order_create_date) pairs to exclude from the
+                             # add-back average only (still capped in target_value; fence unchanged). Fill in real one-off orders here.
+MONTH_TARGET = "sum"         # "sum" = monthly total of capped/excluded orders (with optional add-back)
+                             # "p90" = 90th percentile of each month's individual order values (turns off add-back)
 
 # Conversion: quotes that do not convert are closed quickly, so every quote is counted and a quote
 # counts as converted once it has an order.
@@ -201,6 +205,23 @@ def tag_outliers(ev: pd.DataFrame, fence: float) -> pd.DataFrame:
     return ev
 
 
+def _use_addback() -> bool:
+    """True when outlier add-back is active (MONTH_TARGET == 'sum', ADD_BACK_OUTLIERS is True, and OUTLIER_ACTION != 'tag')."""
+    if MONTH_TARGET not in ("sum", "p90"):
+        raise ValueError(f"MONTH_TARGET must be 'sum' or 'p90', got {MONTH_TARGET!r}")
+    return MONTH_TARGET == "sum" and ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
+
+
+def _one_off_mask(ev: pd.DataFrame) -> pd.Series:
+    """Boolean mask on order_events `ev` for (opportunity_id_on_header, order_create_date) pairs in ONE_OFF_ORDERS."""
+    if not ONE_OFF_ORDERS or len(ev) == 0:
+        return pd.Series(False, index=ev.index, dtype=bool)
+    keys = {(str(opp).strip(), pd.Timestamp(dt).normalize()) for opp, dt in ONE_OFF_ORDERS}
+    ev_opp = ev["opportunity_id_on_header"].astype(str).str.strip()
+    ev_dt = ev["order_create_date"].dt.normalize()
+    return pd.Series([(o, d) in keys for o, d in zip(ev_opp, ev_dt)], index=ev.index, dtype=bool)
+
+
 def quote_table(uni: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
     """
     One row per quote version. UNIVERSE repeats the opportunity/quote columns on every order row,
@@ -265,7 +286,7 @@ def _in_window(dates, month, start_back, end_back=0):
     return (dates >= month - pd.DateOffset(months=start_back)) & (dates < month - pd.DateOffset(months=end_back))
 
 
-TARGET_COLS = ["order_value", "target_value", "n_orders", "outlier_value", "outlier_n"]
+TARGET_COLS = ["order_value", "target_value", "n_orders", "outlier_value", "outlier_n", "addback_removed"]
 
 
 def clip_data(data: dict[str, pd.DataFrame], data_end) -> dict[str, pd.DataFrame]:
@@ -290,6 +311,8 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     The outlier fence and conversion lags are estimated strictly BEFORE the first test month (no look-ahead).
     Returns (features, last_actual_month). Settings used are kept in feat.attrs.
     """
+    if MONTH_TARGET not in ("sum", "p90"):
+        raise ValueError(f"MONTH_TARGET must be 'sum' or 'p90', got {MONTH_TARGET!r}")
     end_cfg = data_end if data_end is not None else DATA_END
     full_last = last_complete_month(data["odr"]["order_create_date"])
     clipped = clip_data(data, end_cfg)
@@ -302,6 +325,7 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     ev_pre = ev[ev["order_create_date"] < test_start]
     fence = outlier_fence(ev_pre if len(ev_pre) else ev)
     ev = tag_outliers(ev, fence)
+    ev["is_one_off"] = _one_off_mask(ev)
     first = ev["order_month"].min()
     months = pd.date_range(first, last_actual + pd.DateOffset(months=extra_months), freq="MS")
 
@@ -315,10 +339,20 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     feat["order_value"] = monthly(odr, "month", "net_amount_usd")            # total order value (ORDERS_DAILY_REF)
     feat["n_orders"] = ev.groupby("order_month").size().reindex(months, fill_value=0)
     out = ev[ev["is_outlier"]]
+    out_addback = ev[ev["is_outlier"] & ~ev["is_one_off"]]
     feat["outlier_n"] = out.groupby("order_month").size().reindex(months, fill_value=0)
     feat["outlier_value"] = monthly(out, "order_month", "order_value")
     removed = {"tag": 0, "cap": monthly(out, "order_month", "excess_value"), "exclude": feat["outlier_value"]}[OUTLIER_ACTION]
-    feat["target_value"] = feat["order_value"] - removed                     # what every model forecasts
+    if MONTH_TARGET == "sum":
+        feat["target_value"] = feat["order_value"] - removed                 # what every model forecasts
+        feat["addback_removed"] = {
+            "tag": pd.Series(0.0, index=months),
+            "cap": monthly(out_addback, "order_month", "excess_value"),
+            "exclude": monthly(out_addback, "order_month", "order_value"),
+        }[OUTLIER_ACTION]
+    else:
+        feat["target_value"] = ev.groupby("order_month")["order_value"].quantile(0.90).reindex(months, fill_value=0.0)
+        feat["addback_removed"] = 0.0
     feat.loc[feat.index > last_actual, TARGET_COLS] = np.nan
 
     # ---- calendar (HPE fiscal year: Nov-Oct) ----
@@ -495,7 +529,9 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
     unseen = feat.index > last_actual + pd.DateOffset(months=1)
     feat.loc[unseen, [c for c in feat if c not in TARGET_COLS and c not in CALENDAR_COLS]] = np.nan
     feat.attrs.update(dropped_features=dropped.round(2).to_dict(), outlier_fence=fence, fence_before=test_start,
-                      conversion_lag=L, opp_conversion_lag=L_opp,
+                      conversion_lag=L, opp_conversion_lag=L_opp, month_target=MONTH_TARGET,
+                      one_off_matched=int(ev["is_one_off"].sum()),
+                      one_off_outliers_matched=int((ev["is_outlier"] & ev["is_one_off"]).sum()),
                       outlier_orders=ev[ev["is_outlier"]].sort_values("order_value", ascending=False).to_dict("records"))
     return feat, last_actual
 
@@ -503,13 +539,15 @@ def build_features(data: dict[str, pd.DataFrame], extra_months: int = 6, test_mo
 def expected_addback(feat: pd.DataFrame, origin: pd.Timestamp, window: int | None = None) -> float:
     """
     Expected monthly outlier add-back known at `origin`: trailing `window`-month (default OUTLIER_WINDOW)
-    mean of (order_value - target_value) over months <= origin. Equals excess above the fence for "cap",
-    full outlier value for "exclude", and 0 when ADD_BACK_OUTLIERS is False or OUTLIER_ACTION == "tag".
+    mean of monthly outlier amounts (excluding ONE_OFF_ORDERS) over months <= origin. Equals excess above
+    the fence for "cap", full outlier value for "exclude", and 0 when ADD_BACK_OUTLIERS is False,
+    OUTLIER_ACTION == "tag", or MONTH_TARGET == "p90".
     """
-    if not ADD_BACK_OUTLIERS or OUTLIER_ACTION == "tag":
+    if not _use_addback():
         return 0.0
     w = OUTLIER_WINDOW if window is None else int(window)
-    removed = (feat["order_value"] - feat["target_value"]).loc[:origin].dropna()
+    src = feat["addback_removed"] if "addback_removed" in feat.columns else (feat["order_value"] - feat["target_value"])
+    removed = src.loc[:origin].dropna()
     return float(removed.tail(w).mean()) if len(removed) else 0.0
 
 
@@ -604,10 +642,11 @@ FEATURE_RULES = [
     (r"server_share_12m$", "Mix", "net_amount_usd with mtrl_mstr_mtrl_grp_cd = SERVER / all net_amount_usd, M-12 ... M-1."),
     (r"very_frequent_share_12m$", "Mix", "net_amount_usd with entity_tier containing 'Very Frequent' / all net_amount_usd, M-12 ... M-1."),
     (r"order_value$", "Target", "Sum of net_amount_usd in ORDERS_DAILY_REF for month M (actual)."),
-    (r"target_value$", "Target", "order_value after OUTLIER_ACTION: tag = unchanged, cap = outlier orders cut to the fence, exclude = outlier orders removed."),
+    (r"target_value$", "Target", "Monthly target forecasted by every model: when MONTH_TARGET = 'sum', order_value after OUTLIER_ACTION (tag = unchanged, cap = outlier orders cut to the fence, exclude = outlier orders removed); when MONTH_TARGET = 'p90', 90th percentile of each month's individual order values."),
     (r"n_orders$", "Target", "Number of orders (opportunity x order day) in month M."),
     (r"outlier_n$", "Target", "Number of outlier orders in month M."),
     (r"outlier_value$", "Target", "Value of outlier orders in month M."),
+    (r"addback_removed$", "Target", "Monthly outlier amount eligible for expected_addback (excludes ONE_OFF_ORDERS; 0 when MONTH_TARGET = 'p90' or OUTLIER_ACTION = 'tag')."),
 ]
 
 
@@ -1014,6 +1053,9 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
     TRAIN: at the first origin (the month before the first test month), each model's in-sample fit on the
            months it was trained on. Compared with TEST it shows overfitting.
     """
+    if MONTH_TARGET not in ("sum", "p90"):
+        raise ValueError(f"MONTH_TARGET must be 'sum' or 'p90', got {MONTH_TARGET!r}")
+    actual_total_col = "order_value" if MONTH_TARGET == "sum" else "target_value"
     S = backtest_months(last_actual, months)
     Hmax = max(APPROACHES.values())
     designs = make_designs(feat)
@@ -1031,7 +1073,7 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
                 p = preds[h - 1]
                 out.append(dict(model=name, set="test", origin=T, h=h, target_month=M, pred=p,
                                 addback=add, pred_total=p + add,
-                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
+                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, actual_total_col]))
             done += 1
             if progress:
                 progress(done / steps, f"{name}: origin {T:%b %Y}")
@@ -1068,7 +1110,7 @@ def run_backtest(feat: pd.DataFrame, last_actual: pd.Timestamp, months=None, pro
                 add = expected_addback(feat, orig)
                 out.append(dict(model=name, set="train", origin=orig, h=h, target_month=M,
                                 pred=p, addback=add, pred_total=p + add,
-                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, "order_value"]))
+                                actual=feat.at[M, "target_value"], actual_total=feat.at[M, actual_total_col]))
     bt = pd.DataFrame(out)
     bt.attrs["selection"] = selection_log(designs).to_dict("records")   # attrs hold plain data only
     return bt
@@ -1133,7 +1175,7 @@ def score_table(bt: pd.DataFrame, approach: str) -> pd.DataFrame:
     Total WAPE and Total bias (base + expected outlier add-back vs total order_value).
     """
     train, test = _approach_rows(bt, approach)
-    has_total = "pred_total" in test.columns and ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
+    has_total = "pred_total" in test.columns and _use_addback()
     rows = []
     for name in MODELS:
         tr, te = train[train["model"] == name], test[test["model"] == name]
@@ -1202,7 +1244,7 @@ def final_forecast(feat: pd.DataFrame, last_actual: pd.Timestamp, bt: pd.DataFra
     """
     T = forecast_origin(last_actual, origin)
     designs = make_designs(feat)
-    use_total = ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
+    use_total = _use_addback()
     add = expected_addback(feat, T)
     out = []
     for approach, H in APPROACHES.items():
@@ -1253,7 +1295,7 @@ def backtest_detail_table(bt: pd.DataFrame, approach: str, h: int | None = None)
     h = APPROACHES[approach] if h is None else int(h)
     best = score_table(bt, approach).index[0]
     th = bt[(bt["set"] == "test") & (bt["model"] == best) & (bt["h"] == h)].sort_values("target_month")
-    use_total = ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag" and "pred_total" in th.columns
+    use_total = _use_addback() and "pred_total" in th.columns
     rows = []
     for _, r in th.iterrows():
         other = th[th["target_month"] != r["target_month"]]
@@ -1288,9 +1330,11 @@ def compare_addback_windows(feat: pd.DataFrame, bt: pd.DataFrame, windows=(12, 6
     Item 8: Compare trailing add-back windows (default 12m vs 6m) on Total MAPE / WAPE / Bias
     for the best model of each approach, using the existing backtest base predictions.
     """
+    use_total = _use_addback()
     test = bt[bt["set"] == "test"].copy()
-    last_actual = feat["order_value"].dropna().index.max()
+    last_actual = feat["target_value"].dropna().index.max()
     best_by_a = {a: score_table(bt, a).index[0] for a in APPROACHES}
+    actual_col = "actual_total" if use_total else "actual"
     rows = []
     for w in windows:
         add_map = {T: expected_addback(feat, T, window=w) for T in test["origin"].unique()}
@@ -1299,7 +1343,7 @@ def compare_addback_windows(feat: pd.DataFrame, bt: pd.DataFrame, windows=(12, 6
         mapes = []
         for a, H in APPROACHES.items():
             sub = tw[(tw["model"] == best_by_a[a]) & (tw["h"] <= H)]
-            m = _metrics(sub["pred_tot"], sub["actual_total"])
+            m = _metrics(sub["pred_tot"], sub[actual_col])
             row[f"{a} Total MAPE"] = m["MAPE"]
             row[f"{a} Total Bias"] = m["Bias"]
             mapes.append(m["MAPE"])
@@ -1307,8 +1351,11 @@ def compare_addback_windows(feat: pd.DataFrame, bt: pd.DataFrame, windows=(12, 6
         rows.append(row)
     res = pd.DataFrame(rows)
     if len(res):
-        best_idx = res["Mean Total MAPE"].idxmin()
-        res["Winner"] = ["Best" if i == best_idx else "" for i in res.index]
+        if use_total:
+            best_idx = res["Mean Total MAPE"].idxmin()
+            res["Winner"] = ["Best" if i == best_idx else "" for i in res.index]
+        else:
+            res["Winner"] = "Add-back off"
     return res
 
 
@@ -1344,13 +1391,17 @@ def outlier_k_sensitivity(data: dict[str, pd.DataFrame], ks=(1.5, 2.0, 2.5), mon
                 "Outlier orders value ($M)": out_val / 1e6,
                 "Capped % of value": exc_val / hist_k["order_value"].sum(),
             }
+            use_total = _use_addback()
             for a in APPROACHES:
                 st_a = score_table(bt_k, a)
                 best = st_a.index[0]
                 row[f"{a} Best"] = best
                 row[f"{a} Test MAPE"] = st_a.loc[best, "Test MAPE"]
                 sub = bt_k[(bt_k["set"] == "test") & (bt_k["model"] == best) & (bt_k["h"] <= APPROACHES[a])]
-                row[f"{a} Total MAPE"] = _metrics(sub["pred_total"], sub["actual_total"])["MAPE"]
+                row[f"{a} Total MAPE"] = _metrics(
+                    sub["pred_total"] if use_total else sub["pred"],
+                    sub["actual_total"] if use_total else sub["actual"],
+                )["MAPE"]
             rows.append(row)
     finally:
         OUTLIER_K = orig_k
@@ -1370,14 +1421,15 @@ def run_cutoff_holdout(data: dict[str, pd.DataFrame], data_end: str = "2026-06",
     fc_cut = final_forecast(feat_cut, last_cut, bt_cut, origin=last_cut)
     # Attach true unclipped actuals from the full dataset for months after `data_end` (e.g. Jul-Sep 2026)
     feat_full, full_last = build_features(data, data_end=None)
-    fc_cut["actual_total"] = fc_cut["month"].map(feat_full.loc[:full_last, "order_value"])
+    use_total = _use_addback()
+    fc_cut["actual_total"] = fc_cut["month"].map(feat_full.loc[:full_last, "order_value" if MONTH_TARGET == "sum" else "target_value"])
     fc_cut["actual_capped"] = fc_cut["month"].map(feat_full.loc[:full_last, "target_value"])
-    fc_cut["actual"] = fc_cut["actual_total"]
-    fc_cut["error_pct"] = (fc_cut["forecast"] - fc_cut["actual_total"]) / fc_cut["actual_total"]
-    fc_cut["adj_error_pct"] = (fc_cut["forecast_adj"] - fc_cut["actual_total"]) / fc_cut["actual_total"]
-    has_act = fc_cut["actual_total"].notna()
+    fc_cut["actual"] = fc_cut["actual_total"] if use_total else fc_cut["actual_capped"]
+    fc_cut["error_pct"] = (fc_cut["forecast"] - fc_cut["actual"]) / fc_cut["actual"]
+    fc_cut["adj_error_pct"] = (fc_cut["forecast_adj"] - fc_cut["actual"]) / fc_cut["actual"]
+    has_act = fc_cut["actual"].notna()
     fc_cut["outside_range"] = np.where(
-        has_act, (fc_cut["actual_total"] < fc_cut["low"]) | (fc_cut["actual_total"] > fc_cut["high"]), np.nan
+        has_act, (fc_cut["actual"] < fc_cut["low"]) | (fc_cut["actual"] > fc_cut["high"]), np.nan
     )
     return fc_cut, summary_table(bt_cut), bt_cut
 
@@ -1434,6 +1486,12 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
         if RECENCY_HALFLIFE else "equal weight on all training months (set 12 or 18 to weight recent months higher)",
         True, "")
 
+    add("MONTH_TARGET", MONTH_TARGET,
+        "monthly total of capped/excluded orders (with optional outlier add-back)"
+        if MONTH_TARGET == "sum"
+        else "90th percentile of each month's individual order values (add-back automatically turned off)",
+        True, "")
+
     out = outlier_table(feat)
     ev = order_events(data["oqo"][data["oqo"]["order_create_date"] < cutoff])
     fb = feat.attrs.get("fence_before", S[0])
@@ -1443,13 +1501,31 @@ def settings_report(data: dict[str, pd.DataFrame], feat: pd.DataFrame, last_actu
         f"{len(out)} outlier orders ({len(out) / len(ev):.1%} of orders, {out['order_value'].sum() / ev['order_value'].sum():.0%} of value, "
         f"excess ${exc_sum / 1e6:.1f}M = {exc_sum / ev['order_value'].sum():.0%} of value) in {out['order_month'].nunique()} months",
         len(out) / len(ev) <= 0.02, "More than 2% of orders flagged: the fence is too low for these customers. Raise OUTLIER_K.")
+    one_off_mask = _one_off_mask(ev)
+    n_one_off_cfg = len(ONE_OFF_ORDERS)
+    n_one_off_matched = int(one_off_mask.sum())
+    n_one_off_outliers = int((one_off_mask & (ev["order_value"] > feat.attrs["outlier_fence"])).sum())
+    add("ONE_OFF_ORDERS", f"{n_one_off_cfg} configured ({n_one_off_matched} matched)",
+        f"{n_one_off_matched} of {n_one_off_cfg} configured one-off order(s) matched loaded orders "
+        f"({n_one_off_outliers} above outlier fence): excluded from add-back average only (still capped in target_value)"
+        if n_one_off_cfg
+        else "none configured (all outlier orders are included in the trailing add-back average)",
+        n_one_off_matched == n_one_off_cfg,
+        "Some ONE_OFF_ORDERS entries did not match any loaded (opportunity_id_on_header, order_create_date) pair: check IDs and dates.")
     add_last = expected_addback(feat, last_actual)
+    use_addback = _use_addback()
     add("ADD_BACK_OUTLIERS / OUTLIER_WINDOW",
-        f"{'on' if ADD_BACK_OUTLIERS else 'off'}, {OUTLIER_WINDOW}m mean",
-        f"adds back ${add_last / 1e6:.2f}M/month at origin {last_actual:%b %Y} (trailing {OUTLIER_WINDOW}m mean of "
-        f"{'excess above fence' if OUTLIER_ACTION == 'cap' else 'removed outlier value'}) -> Total forecast"
-        if ADD_BACK_OUTLIERS and OUTLIER_ACTION != "tag"
-        else "no add-back applied (forecast covers target_value only)",
+        f"off (MONTH_TARGET = 'p90'), {OUTLIER_WINDOW}m mean"
+        if MONTH_TARGET == "p90"
+        else f"{'on' if ADD_BACK_OUTLIERS else 'off'}, {OUTLIER_WINDOW}m mean",
+        (f"adds back ${add_last / 1e6:.2f}M/month at origin {last_actual:%b %Y} (trailing {OUTLIER_WINDOW}m mean of "
+         f"{'excess above fence' if OUTLIER_ACTION == 'cap' else 'removed outlier value'}"
+         + (f", excluding {n_one_off_outliers} one-off outlier(s)" if n_one_off_outliers else "")
+         + ") -> Total forecast")
+        if use_addback
+        else ("no add-back applied (turned off automatically when MONTH_TARGET = 'p90'; forecast covers monthly p90 order value)"
+              if MONTH_TARGET == "p90"
+              else "no add-back applied (forecast covers target_value only)"),
         True, "")
 
     q = quote_table(data["uni"], cutoff)
