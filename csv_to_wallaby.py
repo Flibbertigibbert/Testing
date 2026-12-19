@@ -10,7 +10,7 @@ What it does for each load defined in LOADS below:
   4. Inserts everything in ONE transaction (any error = nothing is loaded).
   5. Compares before/after row count and total with the CSV, and checks audit columns.
 
-Usage (from a terminal, with no arguments it does a DRY RUN, nothing is written):
+Usage (from a terminal, or in a notebook cell: import csv_to_wallaby as m; m.main(['--test-connection']); with no arguments it does a DRY RUN, nothing is written):
     python csv_to_wallaby.py                      # dry run of every load
     python csv_to_wallaby.py --run                # real load of every load
     python csv_to_wallaby.py --run --only ORDERS_DAILY_REF
@@ -85,10 +85,17 @@ CHUNK = 20_000
 # ----------------------------------------------------------------------------
 def make_engine():
     import pyodbc
-    drivers = [d for d in pyodbc.drivers() if "SQL Server" in d]
-    if not drivers:
-        sys.exit("No SQL Server ODBC driver found. Ask IT for 'ODBC Driver 17/18 for SQL Server'.")
-    driver = ODBC_DRIVER or sorted(drivers)[-1]
+    drivers = pyodbc.drivers()
+    modern = [d for d in drivers if d.startswith("ODBC Driver") and "SQL Server" in d]
+    if ODBC_DRIVER:
+        driver = ODBC_DRIVER
+    elif modern:
+        # highest version number, e.g. "ODBC Driver 18 for SQL Server"
+        driver = max(modern, key=lambda d: int("".join(ch for ch in d.split("Driver")[1].split("for")[0] if ch.isdigit()) or 0))
+    else:
+        sys.exit("Only the old 'SQL Server' ODBC driver is installed (it fails with 'Invalid precision value'). "
+                 "Ask IT for 'ODBC Driver 17 or 18 for SQL Server'.\nInstalled drivers: " + ", ".join(drivers))
+    print(f"Using ODBC driver: {driver}")
     conn = (f"DRIVER={{{driver}}};SERVER={SERVER};DATABASE={DATABASE};"
             "Trusted_Connection=yes;TrustServerCertificate=yes;")
     url = "mssql+pyodbc:///?odbc_connect=" + urllib.parse.quote_plus(conn)
@@ -225,13 +232,13 @@ def test_connection(engine):
 
 
 # ----------------------------------------------------------------------------
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", action="store_true", help="really load (default is dry run)")
     ap.add_argument("--only", help="load name to run, e.g. ORDERS_DAILY_REF")
     ap.add_argument("--list-drivers", action="store_true")
     ap.add_argument("--test-connection", action="store_true", help="check login and table permissions, then exit")
-    a = ap.parse_args()
+    a, _ = ap.parse_known_args(argv)   # tolerates Jupyter's extra --f=... argument
 
     if a.list_drivers:
         import pyodbc
